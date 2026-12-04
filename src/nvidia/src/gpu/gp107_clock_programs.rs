@@ -1,8 +1,8 @@
 //! Pascal clock programs for the legacy CLK unit's class 0x02 group.
 
 use super::{
-    gp107_clock_domains::ClockDomains, gp107_clock_points::VF_POINT_CAPACITY,
-    gp107_clock_vfe::ClockVfe, rom_bit,
+    gp107_clock_domains::ClockDomains, gp107_clock_fll::LUT_STEP_UV,
+    gp107_clock_points::VF_POINT_CAPACITY, gp107_clock_vfe::ClockVfe, rom_bit,
 };
 use nv_rs_abi::NvStatus;
 
@@ -11,6 +11,11 @@ const ROM_HEADER_BYTES: usize = 8;
 const ROM_PROGRAM_BYTES: usize = 27;
 const ROM_SLAVES_OFFSET: usize = 13;
 const ROM_VFE_INDEX_OFFSET: usize = 25;
+// "1b1w2b2d" entry (_nv013019rm): the two dwords at 5..13 are kept only for
+// FLL sources (params +0xb0, copied by the 1x master constructor _nv020765rm).
+const ROM_FLL_DATA_OFFSET: usize = 5;
+// 1x master export _nv020771rm writes master +0x40..+0x4c at row 0x0c + 0x44.
+const ROW_FLL_DATA_OFFSET: usize = 0x50;
 const SLAVE_COUNT: u8 = 4;
 const VF_ENTRY_COUNT: u8 = 1;
 
@@ -85,9 +90,13 @@ impl<'a> ClockPrograms<'a> {
             .as_chunks::<ROM_PROGRAM_BYTES>()
             .0;
         for record in records {
+            // GP107 boards carry zeros at 5..13; GP104 FLL masters carry two dwords there.
             if record[0] & 0x0f > SLAVE
                 || clock_source(record[0]) > FLL
-                || record[5..ROM_SLAVES_OFFSET].iter().any(|&byte| byte != 0)
+                || (clock_source(record[0]) != FLL
+                    && record[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET]
+                        .iter()
+                        .any(|&byte| byte != 0))
             {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
@@ -182,6 +191,23 @@ impl<'a> ClockPrograms<'a> {
         Ok(())
     }
 
+    /// _nv020765rm: master +0x40/+0x44 = the two dwords, and the u16 at +0x48 =
+    /// (dword1 * FLL LUT step in uV) >> 12 (step: GP10x HAL _nv019795rm = 10000,
+    /// selected for GP102/GP104/GP107 by _nv005866rm). The upper u16 at +0x4a
+    /// stays zero (params +0xba is never set). _nv020771rm exports them at row 0x50.
+    fn write_fll_data(&self, record: &[u8; ROM_PROGRAM_BYTES], row: &mut [u8]) {
+        let data = &record[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET];
+        for (dst, &src) in row[ROW_FLL_DATA_OFFSET..ROW_FLL_DATA_OFFSET + 8]
+            .iter_mut()
+            .zip(data)
+        {
+            *dst = core::hint::black_box(src);
+        }
+        let dword1 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        let scaled = (u64::from(dword1) * u64::from(LUT_STEP_UV)) >> 12;
+        write_u16(row, ROW_FLL_DATA_OFFSET + 8, scaled as u16);
+    }
+
     pub fn serialize_group(
         &self,
         domains: &ClockDomains<'_>,
@@ -223,6 +249,9 @@ impl<'a> ClockPrograms<'a> {
                 continue;
             }
             row[0x0d] = record[0] >> 7;
+            if row[6] == FLL {
+                self.write_fll_data(record, row);
+            }
             row[0x0e] = record[ROM_VFE_INDEX_OFFSET];
             // The firmware consumes a byte-sized VFE index and two aligned
             // 16-bit V/F point indices. Byte 0x0f is alignment padding.
@@ -316,6 +345,28 @@ mod tests {
             }
         }
     }
+
+
+    #[test]
+    fn gp104_fll_master_data_reaches_the_pmu_row() {
+        // GTX 1070 Ti VBIOS clock-programming entry 12 (GPC FLL master).
+        let record: [u8; ROM_PROGRAM_BYTES] = [
+            0xa0, 0xee, 0x0e, 0xff, 0x00, 0x20, 0xa1, 0x07, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01,
+            0x61, 0x00, 0x03, 0x5a, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0x00, 0x08, 0x4b,
+        ];
+        assert_eq!(clock_source(record[0]), FLL);
+        let records = [record];
+        let programs = ClockPrograms { records: &records };
+        let mut row = std::vec![0u8; PROGRAM_BYTES];
+        programs.write_fll_data(&records[0], &mut row);
+        assert_eq!(
+            &row[0x50..0x58],
+            &[0x20, 0xa1, 0x07, 0x00, 0x30, 0x00, 0x00, 0x00]
+        );
+        // 0x30 * 10000 >> 12 = 117 = 0x75
+        assert_eq!(&row[0x58..0x5c], &[0x75, 0x00, 0x00, 0x00]);
+    }
+
 
     #[test]
     #[ignore = "requires the GP107 board ROM and a PMU capture from NVIDIA's driver"]
