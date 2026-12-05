@@ -264,3 +264,12 @@ fn rearm_stall_clears_enable_if_tripped_concurrently_and_skips_when_pending() {
         ]
     );
 }
+
+#[test]
+fn serves_gp102_and_gp104_only() {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    assert!(serves_chip(ChipId::Gp102));
+    assert!(serves_chip(ChipId::Gp104));
+    assert!(!serves_chip(ChipId::Gp106));
+    assert!(!serves_chip(ChipId::Gp107));
+}

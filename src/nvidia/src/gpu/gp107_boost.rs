@@ -13,6 +13,21 @@
 
 use nv_rs_abi::NvStatus;
 
+/// Chips whose signed runtime takes the PMU clock path: GP102 and GP107, and the GP104
+/// GTX 1070 Ti only with `gp104_runtime_boost=1` (its board scope is checked where the clock
+/// path is prepared).
+pub const fn runtime_clock_chip(
+    id: crate::gpu::legacy_hal::chip::ChipId,
+    gp104_runtime_boost: bool,
+) -> bool {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    match id {
+        ChipId::Gp102 | ChipId::Gp107 => true,
+        ChipId::Gp104 => gp104_runtime_boost,
+        _ => false,
+    }
+}
+
 pub const ACQUIRE_CUDA: u32 = 0x12;
 pub const CLEAR_CUDA: u32 = 0x10;
 pub const PERMANENT: u32 = u32::MAX;
@@ -195,6 +210,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gp104_takes_the_runtime_clock_path_only_when_opted_in() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        assert!(!runtime_clock_chip(ChipId::Gp104, false));
+        assert!(runtime_clock_chip(ChipId::Gp104, true));
+        for chip in [ChipId::Gp102, ChipId::Gp107] {
+            assert!(runtime_clock_chip(chip, false));
+        }
+        assert!(!runtime_clock_chip(ChipId::Gp106, true));
+    }
 
     struct Model {
         admission: u32,

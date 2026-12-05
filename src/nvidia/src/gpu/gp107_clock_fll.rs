@@ -6,6 +6,16 @@ use super::{
 };
 use nv_rs_abi::NvStatus;
 
+/// GPC clock controllers on the GP102 board path: six on GP102, the first four on GP104 (four
+/// GPCs; `PMC_BOOT_0` architecture/implementation `0x134`).
+pub const fn gpc_fll_count(boot0: u32) -> usize {
+    if (boot0 >> 20) & 0x1ff == 0x134 {
+        4
+    } else {
+        6
+    }
+}
+
 const HEADER_BYTES: usize = 0x30;
 const RECORD_BYTES: usize = 0x40;
 pub const GROUP_BYTES: usize = HEADER_BYTES + 32 * RECORD_BYTES;
@@ -248,6 +258,13 @@ pub fn serialize_group(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gp104_has_four_gpc_controllers_and_gp102_six() {
+        // PMC_BOOT_0 of a GTX 1070 Ti (GP104, impl 0x134) and a GTX 1080 Ti (GP102, 0x132).
+        assert_eq!(super::gpc_fll_count(0x1340_00a1), 4);
+        assert_eq!(super::gpc_fll_count(0x1320_00a1), 6);
+    }
+
     extern crate std;
 
     use super::*;

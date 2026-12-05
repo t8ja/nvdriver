@@ -2862,12 +2862,7 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        // GP104 shares GP102's interrupt layout and CE0..3 present mask (0x0f, see
-        // `kernel_ce::default_for_arch`); it reaches this path only with gp104_runtime_boost=1.
-        let gp102 = matches!(
-            profile.id,
-            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-        );
+        let gp102 = nv_rs_core::gpu::gp102_nonstall::serves_chip(profile.id);
         if gp102 {
             crate::gp102_events::start(pci);
         }
@@ -2952,15 +2947,10 @@ fn try_gp107_runtime_clock(
 /// only with `gp104_runtime_boost=1` (the board scope is checked in `prepare_runtime_clock`).
 #[cfg(not(nv_rs_edu_guest))]
 fn runtime_clock_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     unsafe extern "C" {
         fn nv_rs_gp104_runtime_boost() -> bool;
     }
-    match id {
-        ChipId::Gp102 | ChipId::Gp107 => true,
-        ChipId::Gp104 => unsafe { nv_rs_gp104_runtime_boost() },
-        _ => false,
-    }
+    nv_rs_core::gpu::gp107_boost::runtime_clock_chip(id, unsafe { nv_rs_gp104_runtime_boost() })
 }
 
 #[cfg(not(nv_rs_edu_guest))]

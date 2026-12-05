@@ -35,6 +35,28 @@ pub const FECS_FORCE_CLK: u32 = 0x40_988c;
 pub const GPCCS_FORCE_CLK: u32 = 0x41_a88c;
 pub const BE_FORCE_CLK: u32 = 0x40_8a14;
 
+/// `NV_PGRAPH_FIFO`: GR FIFO access control. A GR stall interrupt leaves FIFO access off until
+/// the host writes `GR_FIFO_ACCESS_ENABLED` back (as Nouveau's `gf100_gr_intr` ends every GR
+/// interrupt).
+pub const GR_FIFO: u32 = 0x40_0500;
+pub const GR_FIFO_ACCESS_ENABLED: u32 = 0x0001_0001;
+
+/// Host writes that acknowledge a FECS host interrupt raised during boot (`pending` is the
+/// `0x409c18` status word), in order: clear the FECS interrupt, clear the FECS mailbox-6 status,
+/// clear the GR stall bit, then re-enable GR FIFO access.
+///
+/// `[O]` mmiotrace on a GTX 1070 Ti (GP104, 10de:1b82): `0x400500 = 0x00010001` right after
+/// `0x409c20 = 1` / `0x400100 = 0x80000`. Without the last write golden init stalls on that
+/// board; a P106-100 (GP106) takes the same ack.
+pub const fn fecs_boot_intr_ack_writes(pending: u32) -> [(u32, u32); 4] {
+    [
+        (0x40_9c20, pending),
+        (0x40_9858, u32::MAX),
+        (0x40_0100, 0x0008_0000),
+        (GR_FIFO, GR_FIFO_ACCESS_ENABLED),
+    ]
+}
+
 pub const FECS_METHOD_SAVE: u32 = 0x01;
 pub const FECS_METHOD_BIND: u32 = 0x03;
 pub const FECS_METHOD_GOLDEN_SAVE: u32 = 0x09;
@@ -743,6 +765,23 @@ pub fn create_golden<I: Io>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fecs_boot_intr_ack_reenables_gr_fifo_last() {
+        let writes = fecs_boot_intr_ack_writes(1);
+        assert_eq!(writes[0], (0x40_9c20, 1));
+        let clear = writes
+            .iter()
+            .position(|&(reg, _)| reg == 0x40_0100)
+            .unwrap();
+        let fifo = writes.iter().position(|&(reg, _)| reg == GR_FIFO).unwrap();
+        assert!(
+            fifo > clear,
+            "GR FIFO must be re-enabled after the stall bit is cleared"
+        );
+        assert_eq!(writes[fifo].1, GR_FIFO_ACCESS_ENABLED);
+        assert_eq!(fifo, writes.len() - 1);
+    }
     extern crate std;
     use std::vec::Vec;
 
