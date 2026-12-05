@@ -268,8 +268,12 @@ fn rearm_stall_clears_enable_if_tripped_concurrently_and_skips_when_pending() {
 #[test]
 fn serves_gp102_and_gp104_only() {
     use crate::gpu::legacy_hal::chip::ChipId;
-    assert!(serves_chip(ChipId::Gp102));
-    assert!(serves_chip(ChipId::Gp104));
-    assert!(!serves_chip(ChipId::Gp106));
-    assert!(!serves_chip(ChipId::Gp107));
+    for opt_in in [false, true] {
+        assert!(serves_chip(ChipId::Gp102, opt_in));
+        assert!(!serves_chip(ChipId::Gp106, opt_in));
+        assert!(!serves_chip(ChipId::Gp107, opt_in));
+    }
+    // GP104 reaches the signed runtime at boot clocks too; the MSI service stays opt-in there.
+    assert!(serves_chip(ChipId::Gp104, true));
+    assert!(!serves_chip(ChipId::Gp104, false));
 }

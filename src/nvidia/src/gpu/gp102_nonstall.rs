@@ -287,10 +287,18 @@ pub fn pack_seen(slots: u32, registered: u32) -> u32 {
 
 /// Chips whose signed runtime runs this service on an MSI vector: GP102, and GP104, which shares
 /// GP102's PMC interrupt layout and CE0..3 present mask (`0x0f`, `kernel_ce::default_for_arch`).
-/// GP104 reaches the runtime only with `gp104_runtime_boost=1`.
-pub const fn serves_chip(id: crate::gpu::legacy_hal::chip::ChipId) -> bool {
+/// GP104 also reaches the signed runtime without its opt-in (boot clocks), so the service runs
+/// there only with `gp104_runtime_boost=1`.
+pub const fn serves_chip(
+    id: crate::gpu::legacy_hal::chip::ChipId,
+    gp104_runtime_boost: bool,
+) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
-    matches!(id, ChipId::Gp102 | ChipId::Gp104)
+    match id {
+        ChipId::Gp102 => true,
+        ChipId::Gp104 => gp104_runtime_boost,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

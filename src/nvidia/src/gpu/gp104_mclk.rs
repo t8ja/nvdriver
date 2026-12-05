@@ -193,6 +193,8 @@ pub fn gp104_gddr5_scope(probe: &ScopeProbe) -> bool {
     let strap = (probe.strap & 0x3c) >> 2;
     chip == 0x134
         && probe.pci_id == PCI_ID_GTX_1070_TI
+        && probe.strap != u32::MAX
+        && (probe.strap >> 20) != 0xbad
         && strap == 0
         && probe.fbp_count == FBP_COUNT as u32
         && probe.fuse_subp0 != u32::MAX
@@ -240,6 +242,24 @@ pub const fn cold_entry_state_ok(
         && refmpll_132024 == P8_ENTRY_REFMPLL
         && counter_khz >= P8_ENTRY_MIN_KHZ
         && counter_khz <= P8_ENTRY_MAX_KHZ
+}
+
+/// The `WriteIf` steps that open `UP_COLD_P8_TO_P0` read their register before any cold write.
+/// Each register must hold either the power-on value the stock driver read (run42) or the value
+/// it wrote (already applied); anything else is an unrecorded state, and the cold switch is
+/// refused rather than trained from it with the write skipped. `read` returns `None` on a
+/// failed read.
+pub fn cold_prewrite_state_ok(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
+    for step in &UP_COLD_P8_TO_P0 {
+        let Step::WriteIf(reg, expected, value) = *step else {
+            return true;
+        };
+        match read(reg) {
+            Some(current) if current == expected || current == value => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub const SEQ_P8_RETRAIN: [u32; 165] = [
@@ -721,6 +741,44 @@ mod tests {
 
     use super::*;
 
+    /// Headless rule: no opcode `0x34` instruction and no display-range (0x610000-0x63ffff)
+    /// word anywhere in the script.
+    fn is_headless(words: &[u32]) -> bool {
+        let mut i = 0usize;
+        while i < words.len() {
+            let size = (words[i] >> 16) as usize;
+            if size == 0 || words[i] & 0xffff == 0x34 {
+                return false;
+            }
+            i += size;
+        }
+        !words
+            .iter()
+            .any(|&w| (0x0061_0000..0x0064_0000).contains(&w))
+    }
+
+    #[test]
+    fn headless_check_rejects_opcode_34_and_display_writes() {
+        assert!(is_headless(&[0x0003_0020, 1, 0, 0x0001_0016]));
+        assert!(!is_headless(&[
+            0x0003_0020,
+            1,
+            0,
+            0x0002_0034,
+            0,
+            0x0001_0016
+        ]));
+        assert!(!is_headless(&[
+            0x0003_0020,
+            1,
+            0,
+            0x0003_0021,
+            0x0061_0000,
+            0,
+            0x0001_0016
+        ]));
+    }
+
     fn parses_to_exit(words: &[u32]) -> bool {
         let mut i = 0usize;
         while i < words.len() {
@@ -750,9 +808,7 @@ mod tests {
             assert_eq!(script[0], 0x0003_0020);
             assert_eq!(script[1], 1);
             assert!(script.len() * 4 <= super::super::gp10x_mclk_p0::SEQ_MAX_BYTES);
-            assert!(!script
-                .iter()
-                .any(|&w| (0x0061_0000..0x0064_0000).contains(&w)));
+            assert!(is_headless(script));
         }
     }
 
@@ -774,15 +830,41 @@ mod tests {
     }
 
     #[test]
+    fn cold_prewrite_guard_accepts_only_recorded_values() {
+        let power_on = |reg| match reg {
+            0x0013_71c8 => Some(0x0000_0002),
+            0x0013_7c00 => Some(0x0000_0104),
+            0x0013_7450 => Some(0x8000_032a),
+            _ => None,
+        };
+        assert!(cold_prewrite_state_ok(power_on));
+        // Already at the written value: the skipped write is a no-op.
+        assert!(cold_prewrite_state_ok(|reg| match reg {
+            0x0013_7450 => Some(0x0000_032a),
+            _ => power_on(reg),
+        }));
+        for bad_reg in [0x0013_71c8, 0x0013_7c00, 0x0013_7450] {
+            assert!(!cold_prewrite_state_ok(|reg| if reg == bad_reg {
+                Some(0x1234_5678)
+            } else {
+                power_on(reg)
+            }));
+            assert!(!cold_prewrite_state_ok(|reg| if reg == bad_reg {
+                None
+            } else {
+                power_on(reg)
+            }));
+        }
+    }
+
+    #[test]
     fn cold_scripts_are_headless_and_end_in_exit() {
         for script in [&SEQ_COLD_LOAD_A[..], &SEQ_COLD_LOAD_B, &SEQ_COLD_P8_TO_P0] {
             assert!(parses_to_exit(script));
             assert_eq!(script[0], 0x0003_0020);
             assert_eq!(script[1], 1);
             assert!(script.len() * 4 <= super::super::gp10x_mclk_p0::SEQ_MAX_BYTES);
-            assert!(!script
-                .iter()
-                .any(|&w| (0x0061_0000..0x0064_0000).contains(&w)));
+            assert!(is_headless(script));
         }
         // The cold switch programs the same DRAMPLL coefficient as the warm one.
         assert!(SEQ_COLD_P8_TO_P0
@@ -833,5 +915,18 @@ mod tests {
             ..ok
         }));
         assert!(!gp104_gddr5_scope(&ScopeProbe { strap: 0x84, ..ok }));
+        // A failed strap read must not pass as strap 0 (the mask clears the 0xbad bits).
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            strap: 0xbad0_0000,
+            ..ok
+        }));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            strap: 0xbadf_1100,
+            ..ok
+        }));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            strap: u32::MAX,
+            ..ok
+        }));
     }
 }

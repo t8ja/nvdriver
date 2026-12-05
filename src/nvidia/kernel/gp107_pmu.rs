@@ -920,9 +920,14 @@ impl BoardGroups {
         };
         // GP104 reads only the GPC controllers its VBIOS FLL table lists (the rule the
         // generic path used when the 1070 Ti boost was verified).
-        let gp104 = gp102
-            && nv_rs_core::gpu::gp107_clock_fll::gpc_fll_count(super::read_pri_status(io.aperture.guard, 0).map_err(|_| IO_ERROR)?) == 4;
+        let boot0 = if gp102 {
+            super::read_pri_status(io.aperture.guard, 0).map_err(|_| IO_ERROR)?
+        } else {
+            0
+        };
+        let gp104 = gp102 && nv_rs_core::gpu::gp107_clock_fll::gpc_fll_count(boot0) == 4;
         let mut gpc_khz = None;
+        let mut gpc_read = 0usize;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
             if !gp102 && id > 4 { continue; }
             let scale = match gp107_clock_fll::frequency_scale(fll, domain, Some(id)) {
@@ -935,6 +940,11 @@ impl BoardGroups {
                 return Err(INVALID_STATE);
             }
             gpc_khz = Some(khz);
+            gpc_read += 1;
+        }
+        // Every GP104 GPC controller must be confirmed, not just the rows the table lists.
+        if gp104 && !nv_rs_core::gpu::gp107_clock_fll::gpc_readback_complete(boot0, gpc_read) {
+            return Err(INVALID_STATE);
         }
         let gpc_khz = gpc_khz.ok_or(INVALID_STATE)?;
         let xbar_scale = gp107_clock_fll::frequency_scale(fll, XBAR2CLK, Some(2))?;
@@ -3217,6 +3227,12 @@ impl ClockHardware {
                     &gp104_mclk::UP_P8_TO_P0
                 }
                 Some((r00, r24, cnt)) if gp104_mclk::cold_entry_state_ok(r00, r24, cnt) => {
+                    // The cold table's opening `WriteIf` registers must be at a recorded value
+                    // too; otherwise leave the memory clock alone (note 0x4c470243 = 3).
+                    if !gp104_mclk::cold_prewrite_state_ok(|reg| io.register(reg).ok()) {
+                        io.note(0x4c47_0243, 3);
+                        return Ok(());
+                    }
                     io.note(0x4c47_0243, 2);
                     &gp104_mclk::UP_COLD_P8_TO_P0
                 }
@@ -3509,7 +3525,8 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        if !self.mclk_in_scope(io)? {
+        // The GP102 framebuffer stop/resume probe is not for the GP104 board (mode 3 only).
+        if !self.mclk_in_scope(io)? || self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Self::log_mclk_snapshot(io, 0x0100);

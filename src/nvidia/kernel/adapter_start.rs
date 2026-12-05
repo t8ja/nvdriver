@@ -2862,7 +2862,7 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let gp102 = nv_rs_core::gpu::gp102_nonstall::serves_chip(profile.id);
+        let gp102 = nv_rs_core::gpu::gp102_nonstall::serves_chip(profile.id, gp104_runtime_boost());
         if gp102 {
             crate::gp102_events::start(pci);
         }
@@ -2947,10 +2947,16 @@ fn try_gp107_runtime_clock(
 /// only with `gp104_runtime_boost=1` (the board scope is checked in `prepare_runtime_clock`).
 #[cfg(not(nv_rs_edu_guest))]
 fn runtime_clock_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    nv_rs_core::gpu::gp107_boost::runtime_clock_chip(id, gp104_runtime_boost())
+}
+
+/// The `gp104_runtime_boost` module parameter (GTX 1070 Ti clock path and MSI service opt-in).
+#[cfg(not(nv_rs_edu_guest))]
+fn gp104_runtime_boost() -> bool {
     unsafe extern "C" {
         fn nv_rs_gp104_runtime_boost() -> bool;
     }
-    nv_rs_core::gpu::gp107_boost::runtime_clock_chip(id, unsafe { nv_rs_gp104_runtime_boost() })
+    unsafe { nv_rs_gp104_runtime_boost() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

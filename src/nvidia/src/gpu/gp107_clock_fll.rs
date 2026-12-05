@@ -16,6 +16,12 @@ pub const fn gpc_fll_count(boot0: u32) -> usize {
     }
 }
 
+/// FLL request readback has confirmed every GPC controller the chip has (GP104 skips the rows
+/// its VBIOS table does not list, so it must still end with all four read).
+pub const fn gpc_readback_complete(boot0: u32, gpc_controllers_read: usize) -> bool {
+    gpc_controllers_read == gpc_fll_count(boot0)
+}
+
 const HEADER_BYTES: usize = 0x30;
 const RECORD_BYTES: usize = 0x40;
 pub const GROUP_BYTES: usize = HEADER_BYTES + 32 * RECORD_BYTES;
@@ -263,6 +269,13 @@ mod tests {
         // PMC_BOOT_0 of a GTX 1070 Ti (GP104, impl 0x134) and a GTX 1080 Ti (GP102, 0x132).
         assert_eq!(super::gpc_fll_count(0x1340_00a1), 4);
         assert_eq!(super::gpc_fll_count(0x1320_00a1), 6);
+    }
+
+    #[test]
+    fn gp104_readback_needs_all_four_gpc_controllers() {
+        assert!(super::gpc_readback_complete(0x1340_00a1, 4));
+        assert!(!super::gpc_readback_complete(0x1340_00a1, 3));
+        assert!(!super::gpc_readback_complete(0x1340_00a1, 1));
     }
 
     extern crate std;
