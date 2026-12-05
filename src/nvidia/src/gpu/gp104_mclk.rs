@@ -249,6 +249,14 @@ pub const fn cold_entry_state_ok(
 /// it wrote (already applied); anything else is an unrecorded state, and the cold switch is
 /// refused rather than trained from it with the write skipped. `read` returns `None` on a
 /// failed read.
+/// Every FBP reports DRAM training complete (`0x900974 + fbp * FBP_STRIDE`, no
+/// `TRAINING_STATUS_MASK` bit; the `CheckTraining` step's test). A failed read is not clean.
+pub fn training_clean(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
+    (0..FBP_COUNT).all(|fbp| {
+        read(0x0090_0974 + fbp as u32 * FBP_STRIDE).is_some_and(|st| st & TRAINING_STATUS_MASK == 0)
+    })
+}
+
 pub fn cold_prewrite_state_ok(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
     for step in &UP_COLD_P8_TO_P0 {
         let Step::WriteIf(reg, expected, value) = *step else {
@@ -827,6 +835,25 @@ mod tests {
         assert!(!cold_entry_state_ok(0x1801_0002, 0x0004_3b01, 404_492));
         assert!(!cold_entry_state_ok(0x1801_0000, 0x0004_3b01, 0));
         assert!(!p8_entry_state_ok(0x1801_0000, 0x0004_3b01, 404_492));
+    }
+
+    #[test]
+    fn training_clean_needs_every_fbp_trained() {
+        assert!(training_clean(|_| Some(0x10)));
+        assert!(!training_clean(|reg| Some(
+            if reg == 0x0090_0974 + 2 * FBP_STRIDE {
+                0x0a
+            } else {
+                0
+            }
+        )));
+        assert!(!training_clean(|reg| {
+            if reg == 0x0090_0974 + 3 * FBP_STRIDE {
+                None
+            } else {
+                Some(0)
+            }
+        }));
     }
 
     #[test]

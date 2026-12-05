@@ -2835,8 +2835,14 @@ impl ClockHardware {
                 };
                 io.note(0x4c47_01f1, mux_f0);
                 io.note(0x4c47_01f2, ref_coeff);
+                // GP104: a P8 clock is not enough after a failed retrain; DRAM training must
+                // also read complete on every FBP, or the board stays quarantined.
                 gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm)
-                    && gp10x_mclk_p0::training_clean(active_subp0, |reg| io.register(reg).ok())
+                    && if active_subp0 == gp104_mclk::SCOPE_TAG {
+                        gp104_mclk::training_clean(|reg| io.register(reg).ok())
+                    } else {
+                        gp10x_mclk_p0::training_clean(active_subp0, |reg| io.register(reg).ok())
+                    }
             },
             |(io, transport, packet_buf)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
