@@ -1997,12 +1997,19 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
+/// Boards whose live NAFLL clocks hwmon samples: the GP102 GTX 1080 Ti and the GP104
+/// GTX 1070 Ti (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
+#[cfg(not(nv_rs_edu_guest))]
+fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
+    matches!(((boot0 >> 20) & 0x1ff, pci_device_id), (0x132, 0x1b06_10de) | (0x134, 0x1b82_10de))
+}
+
 /// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
     unsafe {
         if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
-            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+            .is_some_and(|f| gp10x_clock_board(f.boot0, f.pci_device_id)) {
             return;
         }
         let pci = (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2169,9 +2176,9 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
+        let boost3_scope = gp10x_clock_board(f.boot0, f.pci_device_id);
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
+            let boot0 = if gp10x_clock_board(f.boot0, f.pci_device_id) { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
         if let Some(khz) = read_nafll_khz(0x13_2a58) {
@@ -2202,8 +2209,8 @@ pub(crate) unsafe fn update_live_telemetry(
                     f.live_mclk_observed = true;
                 }
             } else if boot_id.boot0_arch == 0x130
-                && boot_id.boot0_impl == 0x2
-                && f.pci_device_id == 0x1b06_10de
+                && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
+                    || (boot_id.boot0_impl == 0x4 && f.pci_device_id == 0x1b82_10de))
             {
                 let mode = crate::adapter_start::effective_gp10x_mclk_p0(pci);
                 nv_rs_core::gpu::gp10x_mclk_p0::sample_gp102_mclk_telemetry(

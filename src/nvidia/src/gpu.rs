@@ -76,6 +76,7 @@ pub mod gddr5x_timings;
 pub mod gmmu_fault_buffer_size;
 pub mod gp102_cold_post;
 pub mod gp102_nonstall;
+pub mod gp104_mclk;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
 pub mod gp106_early;

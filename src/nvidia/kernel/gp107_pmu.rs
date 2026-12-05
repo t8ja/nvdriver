@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -789,7 +789,7 @@ impl BoardGroups {
                 {
                     let boot0 = io.register(0x0000_0000)?;
                     let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-                    if gp10x_boost3::gp102_boost3_in_scope(boot0, pci_id) {
+                    if gp10x_boost3::boost3_in_scope(boot0, pci_id) {
                         Self::load_fll(io, transport)?;
                     }
                 }
@@ -2884,15 +2884,20 @@ impl ClockHardware {
     /// or latches the MCLK transition it describes. It is not read-only: the frequency
     /// sample arms the `0x132128` counter and puts its configuration back.
     #[inline(never)]
-    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) {
+    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) -> Option<(u32, u32, u32)> {
         io.note(0x4c47_01d0, tag);
-        if let Err(err) = Self::read_mclk_snapshot(io) {
-            io.note(0x4c47_01ee, err.0);
+        match Self::read_mclk_snapshot(io) {
+            Ok(values) => Some(values),
+            Err(err) => {
+                io.note(0x4c47_01ee, err.0);
+                None
+            }
         }
     }
 
+    /// Returns `(0x132000, 0x132024, MCLK counter kHz)` from the same sample it notes.
     #[inline(never)]
-    fn read_mclk_snapshot(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+    fn read_mclk_snapshot(io: &mut PmuIo<'_, '_>) -> Result<(u32, u32, u32), NvStatus> {
         let cnt = Self::read_mclk_counter_khz(io)?;
         io.note(0x4c47_01d1, cnt);
         let r24 = io.register(0x0013_2024)?;
@@ -2914,7 +2919,7 @@ impl ClockHardware {
             st_pack |= (st & 0xf) << (fbp * 4);
         }
         io.note(0x4c47_01ea, st_pack);
-        Ok(())
+        Ok((r00, r24, cnt))
     }
 
     #[inline(never)]
@@ -3046,11 +3051,104 @@ impl ClockHardware {
         Ok(())
     }
 
+    /// GP104 GDDR5 scope guard: reads only (`gp104_mclk::gp104_gddr5_scope`).
+    #[inline(never)]
+    fn gp104_in_scope(io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
+        let probe = gp104_mclk::ScopeProbe {
+            boot0: io.register(0x0000_0000)?,
+            pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
+            strap: io.register(0x0010_1000)?,
+            fbp_count: io.register(0x0002_2438)?,
+            fuse_subp0: io.register(0x0002_1c00)?,
+        };
+        let ok = gp104_mclk::gp104_gddr5_scope(&probe);
+        io.note(0x4c47_0240, u32::from(ok) | ((probe.fbp_count & 0xff) << 8) | (probe.pci_id & 0xffff_0000));
+        Ok(ok)
+    }
+
+    /// Replays one traced GP104 transition (`gp104_mclk::UP_P8_TO_P0` / `DOWN_P0_TO_P8`).
+    /// Note 0x4c470241 = step index reached; 0x4c470242 = failing training status.
+    #[inline(never)]
+    fn run_gp104_steps(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        seq_buf: &mut ImageBuffer,
+        steps: &[gp104_mclk::Step],
+    ) -> Result<(), NvStatus> {
+        use gp104_mclk::Step;
+        for (index, step) in steps.iter().enumerate() {
+            io.note(0x4c47_0241, index as u32);
+            match *step {
+                Step::Fbpa050(high) => {
+                    for fbp in 0..gp104_mclk::FBP_COUNT {
+                        let reg = gp104_mclk::FBPA_050_BASE + (fbp as u32) * gp104_mclk::FBP_STRIDE;
+                        let cur = io.register(reg)?;
+                        io.write_register(reg, gp104_mclk::fbpa_050_rmw(cur, high))?;
+                    }
+                }
+                Step::Pairs(pairs) => Self::write_pairs(io, pairs)?,
+                Step::Write(reg, val) => io.write_register(reg, val)?,
+                Step::Seq(script, id) => {
+                    let n = Self::write_seq_words_in(seq_buf, |w| {
+                        let dst = w.get_mut(..script.len())?;
+                        for (d, &s) in dst.iter_mut().zip(script) {
+                            *d = core::hint::black_box(s);
+                        }
+                        Some(script.len())
+                    })?;
+                    Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
+                }
+                Step::WriteIf(reg, expect, val) => {
+                    let cur = io.register(reg)?;
+                    if cur == expect {
+                        io.write_register(reg, val)?;
+                    } else {
+                        io.note(0x4c47_0244, cur);
+                    }
+                }
+                Step::TrainingPatterns => {
+                    for (index, &(sel, data)) in gp104_mclk::PATTERN_A.iter().enumerate() {
+                        let idx = (index as u32) << 8;
+                        Self::write_pairs(io, &[
+                            (0x009a_0968, idx), (0x009a_0920, sel), (0x009a_0918, data),
+                            (0x009a_0920, sel | 0x100), (0x009a_0918, data),
+                            (0x009a_096c, idx), (0x009a_0924, sel), (0x009a_091c, data),
+                            (0x009a_0924, sel | 0x100), (0x009a_091c, data),
+                        ])?;
+                    }
+                    for (reg_idx, reg_data) in [(0x009a_0968, 0x009a_0900), (0x009a_096c, 0x009a_0904)] {
+                        for (index, &data) in gp104_mclk::PATTERN_B.iter().enumerate() {
+                            io.write_register(reg_idx, index as u32)?;
+                            io.write_register(reg_data, data)?;
+                        }
+                    }
+                }
+                Step::CheckTraining => {
+                    for fbp in 0..gp104_mclk::FBP_COUNT {
+                        let st = io.register(0x0090_0974 + (fbp as u32) * gp104_mclk::FBP_STRIDE)?;
+                        if st & gp104_mclk::TRAINING_STATUS_MASK != 0 {
+                            io.note(0x4c47_0242, ((index as u32) << 16) | ((fbp as u32) << 8) | (st & 0xff));
+                            return Err(INVALID_STATE);
+                        }
+                    }
+                }
+            }
+        }
+        io.note(0x4c47_0241, 0xffff);
+        Ok(())
+    }
+
     /// Scope of the MCLK switch, cached after the first conclusive answer. `Ok(false)` is a
     /// board outside the observed scope; nothing has been written and nothing is latched.
     #[inline(never)]
     fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
         if !self.mclk_scope_checked {
+            if Self::gp104_in_scope(io)? {
+                self.mclk_active_subp0 = gp104_mclk::SCOPE_TAG;
+                self.mclk_supported = true;
+                self.mclk_scope_checked = true;
+                return Ok(true);
+            }
             let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_strap0(io))?;
             if let Some(active_subp0) = scope {
                 self.mclk_active_subp0 = active_subp0;
@@ -3073,7 +3171,7 @@ impl ClockHardware {
         if self.mclk_init_done {
             return Ok(());
         }
-        if !self.mclk_in_scope(io)? {
+        if !self.mclk_in_scope(io)? || self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let active_subp0 = self.mclk_active_subp0;
@@ -3115,6 +3213,36 @@ impl ClockHardware {
             return Ok(());
         }
         self.mclk_touched = false;
+        if self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
+            // Only replay the recorded P8 -> P0 steps from the P8 state they were recorded in,
+            // judged from the same sample the 0x0400 snapshot notes (run37: a second counter
+            // sample taken right after the first one did not read back the clock).
+            // A card fresh from power-on (no stock load this boot) takes the traced cold-load
+            // steps instead (run42).
+            let steps: &[gp104_mclk::Step] = match Self::log_mclk_snapshot(io, 0x0400) {
+                Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => {
+                    &gp104_mclk::UP_P8_TO_P0
+                }
+                Some((r00, r24, cnt)) if gp104_mclk::cold_entry_state_ok(r00, r24, cnt) => {
+                    io.note(0x4c47_0243, 2);
+                    &gp104_mclk::UP_COLD_P8_TO_P0
+                }
+                _ => {
+                    // Leave the memory clock where it is; the core boost still goes ahead.
+                    io.note(0x4c47_0243, 1);
+                    return Ok(());
+                }
+            };
+            self.mclk_touched = true;
+            let res = Self::run_gp104_steps(io, transport, self.seq_buf.as_mut().ok_or(INVALID_STATE)?, steps);
+            if res.is_ok() {
+                self.mclk_p0_active = true;
+            } else if let Err(err) = res {
+                io.note(0x4c47_01df, err.0 | 0x0400_0000);
+            }
+            Self::log_mclk_snapshot(io, 0x0402);
+            return gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res);
+        }
         let res: Result<(), NvStatus> = (|| {
             self.init_mclk_once(io, transport)?;
             let active_subp0 = self.mclk_active_subp0;
@@ -3186,6 +3314,20 @@ impl ClockHardware {
         }
         if !*mclk_p0_active {
             return Ok(());
+        }
+        if active_subp0 == gp104_mclk::SCOPE_TAG {
+            let res = Self::run_gp104_steps(io, transport, seq_buf, &gp104_mclk::DOWN_P0_TO_P8);
+            match res {
+                Ok(()) => {
+                    *mclk_p0_active = false;
+                    Self::log_mclk_snapshot(io, 0x0404);
+                }
+                Err(err) => {
+                    io.note(0x4c47_01df, err.0 | 0x8400_0000);
+                    Self::log_mclk_restore_fault(io);
+                }
+            }
+            return res;
         }
         let res: Result<(), NvStatus> = (|| {
             // Phase D1: P0 (5508 MHz) -> P5 (810 MHz) (0x137300 at L1044177).
@@ -3345,7 +3487,7 @@ impl ClockHardware {
             1 => self.probe_mclk_seq(io, transport),
             // Gate 2 (Probe 2): FBIO shadow bank init + pattern RAM + SEQ1_init at 405 MHz.
             2 => self.init_mclk_once(io, transport)
-                .map(|()| Self::log_mclk_snapshot(io, 0x0201)),
+                .map(|()| { let _ = Self::log_mclk_snapshot(io, 0x0201); }),
             // Mode 3 activates P0 automatically during CUDA boost (ClockHardware::raise).
             3 => self.mclk_in_scope(io).and_then(|supported| {
                 if supported {

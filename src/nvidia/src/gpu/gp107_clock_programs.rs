@@ -346,7 +346,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn gp104_fll_master_data_reaches_the_pmu_row() {
         // GTX 1070 Ti VBIOS clock-programming entry 12 (GPC FLL master).
@@ -366,7 +365,6 @@ mod tests {
         // 0x30 * 10000 >> 12 = 117 = 0x75
         assert_eq!(&row[0x58..0x5c], &[0x75, 0x00, 0x00, 0x00]);
     }
-
 
     #[test]
     #[ignore = "requires the GP107 board ROM and a PMU capture from NVIDIA's driver"]
