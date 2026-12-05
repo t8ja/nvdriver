@@ -2862,7 +2862,12 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let gp102 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102;
+        // GP104 shares GP102's interrupt layout and CE0..3 present mask (0x0f, see
+        // `kernel_ce::default_for_arch`); it reaches this path only with gp104_runtime_boost=1.
+        let gp102 = matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        );
         if gp102 {
             crate::gp102_events::start(pci);
         }

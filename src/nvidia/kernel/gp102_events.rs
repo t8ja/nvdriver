@@ -1,7 +1,8 @@
 //! GP102 engine interrupts for the Pascal runtime on an MSI vector of the GPU's own.
 //!
 //! Adapted from dcr000's GP100 fix (`c32b2ccf`). Between `activate_legacy_runtime` and
-//! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102 only):
+//! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102, and GP104
+//! with `gp104_runtime_boost=1`):
 //! - allocates one MSI vector (`nv_rs_irq_prepare`);
 //! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and, with `gp102_events` bit 1,
 //!   GR's PMC stall bit (`0x160`);
