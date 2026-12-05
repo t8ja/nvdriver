@@ -1157,7 +1157,7 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
     // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
     // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
-    // (GP104) and the GP107 path leave it clear, so this is a no-op there.
+    // Ti (GP104) raises it too; the GP107 path leaves it clear, so this is a no-op there.
     let pending = guard.read(0x409c18)?;
     if pending != 0 {
         let code = guard.read(FECS + 0x818)?;
@@ -1165,6 +1165,12 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
         guard.write(0x409c20, pending)?;
         guard.write(FECS + 0x858, u32::MAX)?;
         guard.write(0x400100, 0x0008_0000)?;
+        // The GR stall interrupt leaves GR FIFO access off until the host turns it back on.
+        // `[O]` mmiotrace on a GTX 1070 Ti (GP104, 10de:1b82): 0x400500 = 0x00010001 right
+        // after 0x409c20 = 1 / 0x400100 = 0x80000 (as Nouveau's gf100_gr_intr ends every GR
+        // interrupt). Without it golden init stalls on that board. Note 4c4701b4 = readback.
+        guard.write(0x400500, 0x0001_0001)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_01b4, guard.read(0x400500)?) };
     }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
