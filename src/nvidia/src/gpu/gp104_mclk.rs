@@ -244,19 +244,24 @@ pub const fn cold_entry_state_ok(
         && counter_khz <= P8_ENTRY_MAX_KHZ
 }
 
+/// One FBP's training status word (`0x900974 + fbp * FBP_STRIDE`) reports training complete:
+/// a readable word (not a `0xbad.....` PRI error or all-ones) with no `TRAINING_STATUS_MASK` bit.
+pub const fn training_status_ok(status: u32) -> bool {
+    status != u32::MAX && (status >> 20) != 0xbad && status & TRAINING_STATUS_MASK == 0
+}
+
+/// Every FBP reports DRAM training complete (`training_status_ok`, the `CheckTraining` step's
+/// test). A failed read is not clean.
+pub fn training_clean(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
+    (0..FBP_COUNT)
+        .all(|fbp| read(0x0090_0974 + fbp as u32 * FBP_STRIDE).is_some_and(training_status_ok))
+}
+
 /// The `WriteIf` steps that open `UP_COLD_P8_TO_P0` read their register before any cold write.
 /// Each register must hold either the power-on value the stock driver read (run42) or the value
 /// it wrote (already applied); anything else is an unrecorded state, and the cold switch is
 /// refused rather than trained from it with the write skipped. `read` returns `None` on a
 /// failed read.
-/// Every FBP reports DRAM training complete (`0x900974 + fbp * FBP_STRIDE`, no
-/// `TRAINING_STATUS_MASK` bit; the `CheckTraining` step's test). A failed read is not clean.
-pub fn training_clean(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
-    (0..FBP_COUNT).all(|fbp| {
-        read(0x0090_0974 + fbp as u32 * FBP_STRIDE).is_some_and(|st| st & TRAINING_STATUS_MASK == 0)
-    })
-}
-
 pub fn cold_prewrite_state_ok(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
     for step in &UP_COLD_P8_TO_P0 {
         let Step::WriteIf(reg, expected, value) = *step else {
@@ -854,6 +859,22 @@ mod tests {
                 Some(0)
             }
         }));
+        // A PRI-error word has a clear low nibble but is not a training result.
+        let pri_error_on_fbp1 = |reg| {
+            Some(if reg == 0x0090_0974 + FBP_STRIDE {
+                0xbadf_1100
+            } else {
+                0x10
+            })
+        };
+        assert!(!training_clean(pri_error_on_fbp1));
+        assert!(!training_clean(|reg| Some(if reg == 0x0090_0974 {
+            u32::MAX
+        } else {
+            0
+        })));
+        assert!(training_status_ok(0x10));
+        assert!(!training_status_ok(0xbadf_1100));
     }
 
     #[test]

@@ -3135,7 +3135,7 @@ impl ClockHardware {
                 Step::CheckTraining => {
                     for fbp in 0..gp104_mclk::FBP_COUNT {
                         let st = io.register(0x0090_0974 + (fbp as u32) * gp104_mclk::FBP_STRIDE)?;
-                        if st & gp104_mclk::TRAINING_STATUS_MASK != 0 {
+                        if !gp104_mclk::training_status_ok(st) {
                             io.note(0x4c47_0242, ((index as u32) << 16) | ((fbp as u32) << 8) | (st & 0xff));
                             return Err(INVALID_STATE);
                         }
