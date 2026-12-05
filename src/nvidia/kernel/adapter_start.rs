@@ -2943,6 +2943,21 @@ fn try_gp107_runtime_clock(
     }
 }
 
+/// Chips that take the signed-PMU clock path: GP102 and GP107, and the GP104 GTX 1070 Ti
+/// only with `gp104_runtime_boost=1` (the board scope is checked in `prepare_runtime_clock`).
+#[cfg(not(nv_rs_edu_guest))]
+fn runtime_clock_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    unsafe extern "C" {
+        fn nv_rs_gp104_runtime_boost() -> bool;
+    }
+    match id {
+        ChipId::Gp102 | ChipId::Gp107 => true,
+        ChipId::Gp104 => unsafe { nv_rs_gp104_runtime_boost() },
+        _ => false,
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp107_signed_runtime_with_pcie(
@@ -3023,7 +3038,7 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
+    if runtime_clock_chip(profile.id)
         && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
     {
         return Ok(true);

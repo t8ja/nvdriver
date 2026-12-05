@@ -4934,11 +4934,16 @@ impl Engine for LiveEngine {
         &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
     ) -> NvStatus {
         if !self.present(gpu)
-            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp107))
+            || !matches!(
+                self.arch_mode,
+                EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp107)
+            )
             || !self.has_gp107_graphics()
         {
-            // GP102 (GTX 1080 Ti) shares the signed-PMU CUDA boost path; its own scope guard
-            // (10de:1b06) is applied where the clock request is serviced.
+            // GP102 (GTX 1080 Ti) and GP104 (GTX 1070 Ti, `gp104_runtime_boost=1`) share the
+            // signed-PMU CUDA boost path; their board scope guards (10de:1b06 / 10de:1b82) are
+            // applied where the clock path is prepared. Without a clock path the runtime
+            // answers NOT_SUPPORTED (nv_rs_runtime_request_clock).
             return NvStatus::NOT_SUPPORTED;
         }
         if !destroy {

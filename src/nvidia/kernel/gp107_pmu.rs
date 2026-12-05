@@ -49,6 +49,13 @@ const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
 const PROM_BASE: u32 = 0x30_0000;
 const PROM_BYTES: usize = 0x40000;
 
+/// GPC clock controllers snapshotted on the GP102 board path: six on GP102, the first four
+/// on GP104 (four GPCs; PMC_BOOT_0 architecture/implementation 0x134). The unread
+/// controllers' state words stay zero on both sides of a comparison.
+const fn gpc_fll_count(boot0: u32) -> usize {
+    if (boot0 >> 20) & 0x1ff == 0x134 { 4 } else { 6 }
+}
+
 pub(super) struct ClockState {
     words: [u32; 18],
     gp102: bool,
@@ -74,7 +81,8 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> R
         pair[1] = read(guard, base + 0x58)?;
     }
     if gp102 {
-        for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..6]) {
+        let gpcs = gpc_fll_count(read(guard, 0)?);
+        for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..gpcs]) {
             pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
             pair[1] = read(guard, base + 0x58)?;
         }
@@ -917,10 +925,18 @@ impl BoardGroups {
             }
             scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
         };
+        // GP104 reads only the GPC controllers its VBIOS FLL table lists (the rule the
+        // generic path used when the 1070 Ti boost was verified).
+        let gp104 = gp102
+            && gpc_fll_count(super::read_pri_status(io.aperture.guard, 0).map_err(|_| IO_ERROR)?) == 4;
         let mut gpc_khz = None;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
             if !gp102 && id > 4 { continue; }
-            let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
+            let scale = match gp107_clock_fll::frequency_scale(fll, domain, Some(id)) {
+                Ok(scale) => scale,
+                Err(_) if gp104 => continue,
+                Err(error) => return Err(error),
+            };
             let khz = read_with_scale(io, scale, base)?;
             if gpc_khz.is_some_and(|prev| prev != khz) {
                 return Err(INVALID_STATE);
