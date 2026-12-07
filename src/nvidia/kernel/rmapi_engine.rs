@@ -449,6 +449,20 @@ impl EngineArchMode {
     pub const fn is_pascal(self) -> bool {
         matches!(self, Self::Pascal(_))
     }
+
+    /// Pascal chips served by the signed (GP107-derived) CUDA runtime: GP107, plus GP102,
+    /// GP104 and GP106 since their runtime was generalised onto it. GP100 keeps its own path.
+    pub const fn uses_signed_pascal_runtime(self) -> bool {
+        matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
+    }
+
+    /// The signed Pascal runtime has no verified encoder runlist or firmware setup on any of
+    /// its chips, so NVENC (engines `0x1b..=0x1d`) must be rejected before DMA is submitted.
+    /// Without this, GP102/GP104/GP106 fell through to the GV100 runlist map (`0x1b` ->
+    /// runlist 2), the channel never scheduled (`0xa06c0101` -> `0x65`), and the runtime retired.
+    pub const fn rejects_encoder(self, engine: u32) -> bool {
+        matches!(engine, 0x1b..=0x1d) && self.uses_signed_pascal_runtime()
+    }
 }
 
 /// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
@@ -4897,9 +4911,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            // The signed GP107 CUDA path has no verified encoder runlist or
+            // The signed Pascal CUDA path has no verified encoder runlist or
             // firmware setup. Reject encoder allocation before submitting DMA.
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
+            _ if self.arch_mode.rejects_encoder(engine) => None,
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -4909,7 +4923,7 @@ impl Engine for LiveEngine {
     }
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
-        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
+        self.arch_mode.uses_signed_pascal_runtime()
     }
 
     fn supports_gp107_cuda_boost(&self, _gpu: u32) -> bool {
@@ -7224,6 +7238,27 @@ impl Engine for LiveEnginePool {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn signed_pascal_runtime_rejects_every_encoder_engine() {
+        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107] {
+            let mode = EngineArchMode::Pascal(chip);
+            assert!(mode.uses_signed_pascal_runtime());
+            for engine in 0x1b..=0x1d {
+                assert!(mode.rejects_encoder(engine), "{chip:?} engine {engine:#x}");
+            }
+            // GR, NVDEC, SEC2 and copy engines are unaffected.
+            for engine in [0x01, 0x09, 0x0a, 0x13, 0x26] {
+                assert!(!mode.rejects_encoder(engine), "{chip:?} engine {engine:#x}");
+            }
+        }
+        for mode in [EngineArchMode::VoltaGv100, EngineArchMode::Pascal(ChipId::Gp100)] {
+            assert!(!mode.uses_signed_pascal_runtime());
+            for engine in 0x1b..=0x1d {
+                assert!(!mode.rejects_encoder(engine), "{mode:?} engine {engine:#x}");
+            }
+        }
+    }
 
     #[test]
     fn gp107_pramin_verifies_zero_and_rejects_failed_transactions() {
