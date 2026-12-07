@@ -2456,6 +2456,17 @@ impl GrFloorsweeping {
             tpc_masks,
         }
     }
+
+    /// TPC mask for a PHYSICAL GPC id, as the stock non-MIG path (`_nv041177rm`) reads it.
+    /// `tpc_masks` is packed by logical index, so count the active GPCs below `phys`.
+    /// A fused or out-of-range GPC gives 0.
+    pub fn tpc_mask_of_physical_gpc(&self, phys: u32) -> u32 {
+        if phys >= 32 || self.gpc_mask & (1u32 << phys) == 0 {
+            return 0;
+        }
+        let logical = (self.gpc_mask & ((1u32 << phys) - 1)).count_ones() as usize;
+        self.tpc_masks.get(logical).copied().unwrap_or(0)
+    }
 }
 
 /// Hardware framebuffer, L2 cache, and DRAM bus geometry for pre-GSP GPUs
@@ -8641,13 +8652,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
             CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
                 Some(fs) => {
-                    let gpc_id = get(params, 0);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 4, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
-                    }
+                    put(params, 4, fs.tpc_mask_of_physical_gpc(get(params, 0)));
+                    status::OK
                 }
                 None => status::NOT_SUPPORTED,
             },
@@ -8683,19 +8689,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
             CMD_GPU_SET_FB_422 => status::OK,
             // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
+            // Non-MIG path: `_nv041177rm` reads the table by physical gpcId (0x6cec97) and gives 0
+            // for an id at or above the GPC count (0x6cec8d); `_nv057937rm` fills that table by
+            // physical index and leaves fused slots at 0 (0x61b7d3..0x61b7f7). Always NV_OK.
             CMD_GR_TPC_MASK => match &gpu.gr_fs {
                 Some(fs) => {
-                    let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6) {
-                        // GTX 1070 discovery queries inactive GPCs; original-handler parity is unverified.
-                        put(params, 0x14, 0);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
-                    }
+                    put(params, 0x14, fs.tpc_mask_of_physical_gpc(get(params, 0x10)));
+                    status::OK
                 }
                 None => status::NOT_SUPPORTED,
             },

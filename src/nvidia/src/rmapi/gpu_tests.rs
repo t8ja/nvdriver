@@ -5772,6 +5772,88 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
 }
 
+#[test]
+fn gr_tpc_mask_takes_physical_gpc_id_when_a_gpc_is_fused() {
+    let check = |fs: GrFloorsweeping, gr: &[(u32, u32)], fermi: &[(u32, u32)]| {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        g.facts.as_mut().unwrap().gr_fs = Some(fs);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut run_ctrl = |cmd: u32, size: usize, offset: usize, cases: &[(u32, u32)]| {
+            for &(id, expected) in cases {
+                let mut params = std::vec![0u8; size];
+                params[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
+                params[offset + 4..offset + 8].fill(0xff);
+                let mut req = [0u8; 32];
+                req[0..4].copy_from_slice(&client.to_le_bytes());
+                req[4..8].copy_from_slice(&subdev.to_le_bytes());
+                req[8..12].copy_from_slice(&cmd.to_le_bytes());
+                req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+                req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+                let call = Call {
+                    caller: who,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+                assert_eq!(rc, 0);
+                assert_eq!(word(&top, 28), 0, "command {cmd:#x}, GPC {id}");
+                assert_eq!(
+                    word(&params, offset + 4),
+                    expected,
+                    "command {cmd:#x}, GPC {id}"
+                );
+            }
+        };
+        run_ctrl(CMD_GR_TPC_MASK, 24, 0x10, gr);
+        run_ctrl(CMD_GPU_GET_FERMI_TPC_INFO, 8, 0, fermi);
+    };
+
+    check(
+        GrFloorsweeping {
+            gpc_mask: 0b1101,
+            tpc_masks: [0x1f, 0x0f, 0x1e, 0, 0, 0, 0, 0],
+        },
+        &[
+            (0, 0x1f),
+            (1, 0),
+            (2, 0x0f),
+            (3, 0x1e),
+            (4, 0),
+            (5, 0),
+            (7, 0),
+            (32, 0),
+            (u32::MAX, 0),
+        ],
+        &[(3, 0x1e), (1, 0)],
+    );
+    check(
+        GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+        },
+        &[
+            (0, 0x7f),
+            (1, 0x7f),
+            (2, 0x7f),
+            (3, 0x7f),
+            (4, 0x3f),
+            (5, 0x3f),
+            (6, 0),
+        ],
+        &[],
+    );
+}
+
 fn gsp_gpu(minor: u32, gpu_id: u32, device_id: u16, boot0: u32) -> Gpu {
     let pci_id = u32::from(device_id) << 16 | 0x10de;
     Gpu {
