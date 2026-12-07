@@ -13,11 +13,14 @@ All measured on an EVGA GTX 1080 Ti SC2 (Linux 7.3.6, NVIDIA 580.178.04 userspac
 | | This branch | NVIDIA's driver |
 |---|---|---|
 | CUDA, cuDNN 9.5, PyTorch, llama.cpp | works | works |
-| Memory clock | 5505 MHz, 425 GB/s | 5505 MHz |
+| Memory clock under CUDA load | 5508 MHz, 425 GB/s | ~5005 MHz (it holds memory in P2 for CUDA; an NVML clock offset lifts it to the rated 5508) |
 | Core clock under load | up to ~1961 MHz | ~1961 MHz |
 | PCIe copies to / from the card | ~12.8 / 13.2 GB/s (Gen3) | 12.9 / 13.5 GB/s |
-| Qwen2.5-14B Q4_K_M, pp512 / tg128 | ~536 / ~30 tok/s | ~537 / ~29.5 tok/s |
+| Qwen2.5-14B Q4_K_M, pp512 / tg128 | ~536 / ~30 tok/s | not yet recorded |
+| Qwen4-35B-A3B generation, 32k context | 38.7 tok/s | 36.0 tok/s (memory at ~5005 MHz) |
 | Fan | the card's own curve | the card's own curve |
+
+The generation lead over NVIDIA's driver comes mostly from the memory clock: NVIDIA's driver ran these loads at about 5005 MHz, where this branch holds 5508. With NVIDIA's memory lifted to 5508, expect the two to be about even; that comparison hasn't been run yet. Raw logs: [inference-research](https://github.com/randomchaos7800-hub/inference-research/tree/master/gtx1080ti-nvdriver).
 
 A second board (ASUS, a different VBIOS) has confirmed the memory clock, fan curve, PCIe and correctness results. Boost reached the right clock there too. See [#483](https://github.com/nvdriver/nvdriver/pull/483), [#524](https://github.com/nvdriver/nvdriver/pull/524) and [#530](https://github.com/nvdriver/nvdriver/pull/530).
 
