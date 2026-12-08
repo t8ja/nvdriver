@@ -3291,9 +3291,9 @@ impl ClockHardware {
             // Only replay the recorded P8 -> P0 steps from the P8 state they were recorded in,
             // judged from the same sample the 0x0400 snapshot notes (run37: a second counter
             // sample taken right after the first one did not read back the clock).
-            // A GTX 1070 Ti fresh from power-on (no stock load this boot) takes the traced
-            // cold-load steps (run42); Zotac GTX 1070 only has warm-entry scripts so non-P8 /
-            // cold entries leave MCLK untouched while core Boost 3.0 still proceeds.
+            // A GTX 1070 Ti or Zotac GTX 1070 fresh from power-on / VFIO cold reset takes its
+            // traced cold-load steps; any unrecorded entry state leaves MCLK untouched while core
+            // Boost 3.0 still proceeds.
             let steps: &[gp104_mclk::Step] = match Self::log_mclk_snapshot(io, 0x0400) {
                 Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => {
                     if zotac_1070 {
@@ -3302,9 +3302,7 @@ impl ClockHardware {
                         &gp104_mclk::UP_P8_TO_P0
                     }
                 }
-                Some((r00, r24, cnt))
-                    if !zotac_1070 && gp104_mclk::cold_entry_state_ok(r00, r24, cnt) =>
-                {
+                Some((r00, r24, cnt)) if gp104_mclk::cold_entry_state_ok(r00, r24, cnt) => {
                     // The cold table's opening `WriteIf` registers must be at a recorded value
                     // too; otherwise leave the memory clock alone (note 0x4c470243 = 3).
                     if !gp104_mclk::cold_prewrite_state_ok(|reg| io.register(reg).ok()) {
@@ -3312,7 +3310,11 @@ impl ClockHardware {
                         return Ok(());
                     }
                     io.note(0x4c47_0243, 2);
-                    &gp104_mclk::UP_COLD_P8_TO_P0
+                    if zotac_1070 {
+                        &gp104_mclk::UP_ZOTAC_1070_COLD_P8_TO_P0
+                    } else {
+                        &gp104_mclk::UP_COLD_P8_TO_P0
+                    }
                 }
                 _ => {
                     // Leave the memory clock where it is; the core boost still goes ahead.
@@ -3404,7 +3406,7 @@ impl ClockHardware {
         }
         if gp104_mclk::is_gp104_scope_tag(active_subp0) {
             let steps: &[gp104_mclk::Step] = if active_subp0 == gp104_mclk::SCOPE_TAG_ZOTAC_1070 {
-                &gp104_mclk::DOWN_ZOTAC_1070_P0_TO_P5
+                &gp104_mclk::DOWN_ZOTAC_1070_P0_TO_P8
             } else {
                 &gp104_mclk::DOWN_P0_TO_P8
             };

@@ -102,9 +102,9 @@ if [ "$MODE" = "check" ]; then
 fi
 
 case "$MODE" in
-  step2|step3|step2_3) ;;
+  step2|step3|step2_3|step4) ;;
   *)
-    echo "Usage: $0 {check|step2|step3|step2_3}" >&2
+    echo "Usage: $0 {check|step2|step3|step2_3|step4}" >&2
     exit 2
     ;;
 esac
@@ -340,6 +340,149 @@ GUEST3
   cp -f "$REPO/reports/vfio-guest-${TAG}-stock.json" "$OUT/step3-cold-stock.json" || true
 }
 
+run_step4() {
+  local STEP4_CMD
+  STEP4_CMD=$(cat <<'GUEST4'
+run_bw_and_clock() {
+  local phase="$1"
+  echo "=== FULL_SPEED_${phase} ==="
+  timeout 45 python3 - "$phase" <<'PY'
+import ctypes, glob, os, sys, time
+phase = sys.argv[1]
+cu = ctypes.CDLL("libcuda.so.1")
+cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+cu.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+cu.cuMemcpyDtoDAsync_v2.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p]
+cu.cuMemsetD8_v2.argtypes = [ctypes.c_uint64, ctypes.c_ubyte, ctypes.c_size_t]
+ptx = (
+    ".version 6.0\n.target sm_61\n.address_size 64\n"
+    ".visible .entry measure_clock(.param .u64 dst) {\n"
+    "  .reg .u64 addr, t0, c0, dt, dc, ans;\n"
+    "  .reg .u32 rem;\n"
+    "  .reg .pred done;\n"
+    "  ld.param.u64 addr, [dst];\n"
+    "  mov.u32 rem, 1048576;\n"
+    "  mov.u64 t0, %globaltimer;\n"
+    "  mov.u64 c0, %clock64;\n"
+    "L: mov.u64 dt, %globaltimer; sub.u64 dt, dt, t0;\n"
+    "  setp.ge.u64 done, dt, 4000000; @done bra F;\n"
+    "  sub.u32 rem, rem, 1; setp.eq.u32 done, rem, 0; @!done bra L;\n"
+    "F: mov.u64 dc, %clock64; sub.u64 dc, dc, c0;\n"
+    "  mov.u64 ans, 42;\n"
+    "  st.global.u64 [addr], dc; st.global.u64 [addr+8], dt; st.global.u64 [addr+16], ans;\n"
+    "  ret;\n}\n"
+).encode() + b"\x00"
+
+assert cu.cuInit(0) == 0
+dev = ctypes.c_int()
+assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
+ctx = ctypes.c_void_p()
+assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
+mod, fn = ctypes.c_void_p(), ctypes.c_void_p()
+assert cu.cuModuleLoadData(ctypes.byref(mod), ptx) == 0
+assert cu.cuModuleGetFunction(ctypes.byref(fn), mod, b"measure_clock") == 0
+d_out = ctypes.c_uint64()
+assert cu.cuMemAlloc_v2(ctypes.byref(d_out), 24) == 0
+args = (ctypes.c_void_p * 1)(ctypes.addressof(d_out))
+buf = (ctypes.c_uint64 * 3)()
+
+# Let Boost 3.0 settle to 1987 MHz while measuring live %clock64
+for i in range(6):
+    if i > 0:
+        time.sleep(0.35)
+    assert cu.cuMemsetD8_v2(d_out, 0, 24) == 0
+    assert cu.cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, None, args, None) == 0
+    assert cu.cuCtxSynchronize() == 0
+    assert cu.cuMemcpyDtoH_v2(buf, d_out, 24) == 0
+    assert buf[0] > 0 and buf[1] >= 4000000 and buf[2] == 42
+    print(f"{phase}_CLOCK {i+1}: MHz={buf[0]*1000.0/buf[1]:.3f}", flush=True)
+
+# 256 MiB VRAM D2D bandwidth benchmark (20x copies = 10.24 GiB total R+W traffic)
+sz = 256 << 20
+iters = 20
+d_src, d_dst = ctypes.c_uint64(), ctypes.c_uint64()
+assert cu.cuMemAlloc_v2(ctypes.byref(d_src), sz) == 0
+assert cu.cuMemAlloc_v2(ctypes.byref(d_dst), sz) == 0
+assert cu.cuMemsetD8_v2(d_src, 0x5a, sz) == 0
+stream, ev0, ev1 = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+assert cu.cuStreamCreate(ctypes.byref(stream), 0) == 0
+assert cu.cuEventCreate(ctypes.byref(ev0), 0) == 0
+assert cu.cuEventCreate(ctypes.byref(ev1), 0) == 0
+assert cu.cuMemcpyDtoDAsync_v2(d_dst, d_src, sz, stream) == 0
+assert cu.cuStreamSynchronize(stream) == 0
+assert cu.cuEventRecord(ev0, stream) == 0
+for _ in range(iters):
+    assert cu.cuMemcpyDtoDAsync_v2(d_dst, d_src, sz, stream) == 0
+assert cu.cuEventRecord(ev1, stream) == 0
+assert cu.cuStreamSynchronize(stream) == 0
+ms = ctypes.c_float()
+assert cu.cuEventElapsedTime(ctypes.byref(ms), ev0, ev1) == 0
+gbs = (2.0 * sz * iters) / (ms.value * 1e6)
+print(f"{phase}_VRAM_D2D: 256MiBx{iters} elapsed_ms={ms.value:.3f} bw={gbs:.2f} GB/s", flush=True)
+
+# Dump active hwmon while at P0
+for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    try:
+        name = open(f"{d}/name").read().strip()
+    except OSError:
+        continue
+    if "nvdriver" not in name.lower() and "nvidia" not in name.lower():
+        continue
+    print(f"{phase}_HWMON {d} ({name}):", flush=True)
+    for pat in ("pwm*", "temp*_input", "in*_input", "power*_average", "gpc_clock_mhz", "mem_clock_mhz"):
+        for p in sorted(glob.glob(f"{d}/{pat}")):
+            try:
+                val = open(p).read().strip()
+            except OSError as exc:
+                val = f"ERR({exc.errno})"
+            print(f"  {os.path.basename(p)}={val}", flush=True)
+
+cu.cuEventDestroy_v2(ev0)
+cu.cuEventDestroy_v2(ev1)
+cu.cuStreamDestroy_v2(stream)
+cu.cuMemFree_v2(d_src)
+cu.cuMemFree_v2(d_dst)
+cu.cuMemFree_v2(d_out)
+cu.cuModuleUnload(mod)
+cu.cuCtxDestroy_v2(ctx)
+print(f"{phase}_PASS", flush=True)
+PY
+}
+
+run_bw_and_clock COLD_OPEN1
+RC1=$?
+echo "RC1=$RC1"
+
+run_bw_and_clock WARM_REOPEN2
+RC2=$?
+echo "RC2=$RC2"
+
+echo "=== STEP4_GA10X_CUDA_SMOKE (FULL SPEED 1987 MHz SM / 4104 MHz MCLK) ==="
+timeout 90 python3 /repo/tools/vm/ga10x_cuda_smoke.py
+RC3=$?
+echo "RC3=$RC3"
+
+[ "$RC1" -eq 0 ] && [ "$RC2" -eq 0 ] && [ "$RC3" -eq 0 ]
+GUEST4
+)
+
+  echo "=== [STEP 4: FULL-SPEED COLD+WARM 4104 MHz MCLK + 1987 MHz SM on $GPU_BDF] ==="
+  set +e
+  python3 "$REPO/tools/vm/run_vfio_guest.py" \
+    --bdf "$GPU_BDF" \
+    --driver rust \
+    --rombar-off \
+    --timeout 180 \
+    --modparams "gp104_runtime_boost=1 gp10x_boost3=1 gp10x_fan_pmu=1 gp10x_mclk_p0=3" \
+    --cmd "$STEP4_CMD"
+  local rc=$?
+  set -e
+  echo "=== [STEP 4 DONE] rc=$rc ==="
+  cp -f "$REPO/reports/vfio-guest-${TAG}-rust.log" "$OUT/step4-full-speed.log" || true
+  cp -f "$REPO/reports/vfio-guest-${TAG}-rust.json" "$OUT/step4-full-speed.json" || true
+}
+
 case "$MODE" in
   step2)
     run_step2
@@ -357,5 +500,10 @@ case "$MODE" in
     tar -czf "$OUT/step2_3-logs.tar.gz" -C "$OUT" \
       step2_3-run.log step2-compute.log step2-compute.json step3-cold-stock.log step3-cold-stock.json 2>/dev/null || true
     ls -lh "$OUT/step2_3-logs.tar.gz" "$REPO/target/gtx1070-cold-mmiotrace.txt.zst" 2>/dev/null || true
+    ;;
+  step4)
+    run_step4
+    tar -czf "$OUT/step4-logs.tar.gz" -C "$OUT" step4-run.log step4-full-speed.log step4-full-speed.json 2>/dev/null || true
+    ls -lh "$OUT/step4-logs.tar.gz" 2>/dev/null || true
     ;;
 esac
