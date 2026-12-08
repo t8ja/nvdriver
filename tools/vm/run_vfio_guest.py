@@ -53,6 +53,11 @@ KMODS_ORDER = [
     ("9p", "kernel/fs/9p/9p.ko", True),
 ]
 
+STOCK_KMODS = [
+    ("ecc", "kernel/crypto/ecc.ko"),
+    ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
+]
+
 
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
@@ -474,7 +479,7 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, pre_insmod_cmd: str = "") -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -504,6 +509,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
+    if driver == "stock":
+        for mod_name, rel in STOCK_KMODS:
+            kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
+            if kind not in ("builtin", "missing") and src is not None:
+                ko_name = f"{mod_name}.ko"
+                stage_host_kmod(kind, src, fs / "kmods" / ko_name)
+                staged_kmods.append(ko_name)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -643,6 +655,7 @@ if [ "$GPU_COUNT" -eq 0 ]; then
     echo "NV_RS_VFIO_ERROR no_nvidia_gpu_found"
     poweroff -f
 fi
+{pre_insmod_cmd}
 {load_block}
 echo "NV_RS_VFIO_RUN_START"
 {guest_cmd}
@@ -908,11 +921,14 @@ def run_qemu_with_timeout(
     timeout: float,
     grace_seconds: float = 2.0,
 ) -> Tuple[bool, Optional[int], str]:
-    """Run QEMU in its own session and terminate the full process group on timeout.
+    """Run QEMU in its own session and terminate its process tree on timeout.
 
-    When already running as root, stripping the leading ``sudo -n`` prevents an
-    intermediate sudo wrapper from masking QEMU's PID; either way, process-group
-    signalling ensures QEMU releases ``/dev/vfio/*`` before returning.
+    When already running as root, strip the leading ``sudo -n`` so QEMU is the
+    direct session leader instead of a child behind sudo. On timeout, signal the
+    process group with SIGTERM first (so sudo forwards shutdown even under
+    ``Defaults use_pty``) and fall back to SIGKILL (plus sudo child pkill when
+    running under sudo) before reaping, ensuring ``/dev/vfio/*`` is released
+    before returning.
     """
     cmd = list(qemu_cmd)
     used_sudo = len(cmd) >= 2 and cmd[0] == "sudo" and cmd[1] == "-n"
@@ -920,18 +936,21 @@ def run_qemu_with_timeout(
         cmd = cmd[2:]
         used_sudo = False
 
+    def _run_sudo_helper(args: List[str]) -> None:
+        try:
+            subprocess.run(args, capture_output=True, check=False, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     def _signal_pgid(pgid: int, sig: signal.Signals) -> None:
         if used_sudo:
-            subprocess.run(
-                ["sudo", "-n", "kill", f"-{sig.value}", "--", f"-{pgid}"],
-                capture_output=True,
-                check=False,
-                timeout=5,
-            )
+            if sig == signal.SIGKILL:
+                _run_sudo_helper(["sudo", "-n", "pkill", "-KILL", "-P", str(pgid)])
+            _run_sudo_helper(["sudo", "-n", "kill", f"-{sig.value}", "--", f"-{pgid}"])
             return
         try:
             os.killpg(pgid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
 
     proc = subprocess.Popen(
@@ -939,6 +958,8 @@ def run_qemu_with_timeout(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         start_new_session=True,
     )
     try:
@@ -950,7 +971,15 @@ def run_qemu_with_timeout(
             stdout, stderr = proc.communicate(timeout=grace_seconds)
         except subprocess.TimeoutExpired:
             _signal_pgid(proc.pid, signal.SIGKILL)
-            stdout, stderr = proc.communicate()
+            try:
+                stdout, stderr = proc.communicate(timeout=grace_seconds)
+            except subprocess.TimeoutExpired:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                proc.wait()
+                stdout, stderr = "", ""
         return True, None, (stdout or "") + (stderr or "")
 
 
@@ -983,6 +1012,11 @@ def main() -> int:
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
+    ap.add_argument(
+        "--pre-insmod-cmd",
+        default="",
+        help="Optional shell snippet executed inside the guest immediately before insmod",
+    )
     ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
@@ -1030,7 +1064,7 @@ def main() -> int:
 
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk), args.pre_insmod_cmd)
 
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))

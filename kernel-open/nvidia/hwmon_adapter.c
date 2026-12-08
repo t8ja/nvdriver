@@ -333,7 +333,8 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         const struct nv_rs_hwmon_slot *slot = drvdata;
         if (attr == hwmon_pwm_input && slot && slot->dev && dev_is_pci(slot->dev)) {
             struct pci_dev *pdev = to_pci_dev(slot->dev);
-            if (pdev->vendor == 0x10de && pdev->device == 0x1b06)
+            if (pdev->vendor == 0x10de &&
+                (pdev->device == 0x1b06 || pdev->device == 0x1b81 || pdev->device == 0x1b82))
                 return 0444;
         }
         return 0;
