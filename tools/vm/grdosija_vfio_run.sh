@@ -151,14 +151,23 @@ TAG="${TAG//./_}"
 run_step2() {
   local STEP2_CMD
   STEP2_CMD=$(cat <<'GUEST2'
-echo "=== HWMON_IDLE ==="
-for d in /sys/class/hwmon/hwmon*; do
-  grep -qi nvidia "$d/name" 2>/dev/null || continue
-  echo "HWMON_DIR=$d name=$(cat "$d/name")"
-  for f in "$d"/pwm* "$d"/temp*_input "$d"/in*_input "$d"/power*_average "$d"/freq*_input; do
-    [ -r "$f" ] && echo "  $(basename "$f")=$(cat "$f" 2>/dev/null)"
+dump_hwmon() {
+  local label="$1"
+  echo "=== $label ==="
+  for d in /sys/bus/pci/devices/"$GPU_BDF"/hwmon/hwmon* /sys/class/hwmon/hwmon*; do
+    [ -d "$d" ] || continue
+    grep -qiE 'nvdriver|nvidia' "$d/name" 2>/dev/null || continue
+    echo "HWMON_DIR=$d name=$(cat "$d/name" 2>/dev/null)"
+    for f in "$d"/pwm* "$d"/temp*_input "$d"/temp*_max "$d"/temp*_crit \
+             "$d"/in*_input "$d"/power*_average "$d"/power*_cap \
+             "$d"/gpc_clock_mhz "$d"/mem_clock_mhz "$d"/gpu_util_pct "$d"/mem_util_pct "$d"/pstate; do
+      [ -r "$f" ] && echo "  $(basename "$f")=$(cat "$f" 2>/dev/null || echo ENODATA)"
+    done
+    break
   done
-done
+}
+
+dump_hwmon HWMON_IDLE
 
 echo "=== GA10X_CUDA_SMOKE ==="
 timeout 90 python3 /repo/tools/vm/ga10x_cuda_smoke.py
@@ -166,8 +175,8 @@ SMOKE_RC=$?
 echo "SMOKE_RC=$SMOKE_RC"
 
 echo "=== SM61_CLOCK_PROBE + HWMON_ACTIVE ==="
-timeout 30 python3 - <<'PY'
-import ctypes, glob, os
+timeout 45 python3 - <<'PY'
+import ctypes, glob, os, time
 cu = ctypes.CDLL("libcuda.so.1")
 cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
 cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
@@ -203,7 +212,9 @@ d_out = ctypes.c_uint64()
 assert cu.cuMemAlloc_v2(ctypes.byref(d_out), 24) == 0
 args = (ctypes.c_void_p * 1)(ctypes.addressof(d_out))
 buf = (ctypes.c_uint64 * 3)()
-for i in range(5):
+for i in range(10):
+    if i > 0:
+        time.sleep(0.35)
     assert cu.cuMemsetD8_v2(d_out, 0, 24) == 0
     assert cu.cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, None, args, None) == 0
     assert cu.cuCtxSynchronize() == 0
@@ -215,15 +226,20 @@ for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         name = open(f"{d}/name").read().strip()
     except OSError:
         continue
-    if "nvidia" not in name.lower():
+    if "nvdriver" not in name.lower() and "nvidia" not in name.lower():
         continue
     print(f"HWMON_ACTIVE {d} ({name}):", flush=True)
-    for pat in ("pwm*", "temp*_input", "in*_input", "power*_average", "freq*_input"):
+    for pat in (
+        "pwm*", "temp*_input", "temp*_max", "temp*_crit",
+        "in*_input", "power*_average", "power*_cap",
+        "gpc_clock_mhz", "mem_clock_mhz", "gpu_util_pct", "mem_util_pct", "pstate",
+    ):
         for p in sorted(glob.glob(f"{d}/{pat}")):
             try:
-                print(f"  {os.path.basename(p)}={open(p).read().strip()}", flush=True)
-            except OSError:
-                pass
+                val = open(p).read().strip()
+            except OSError as exc:
+                val = f"ERR({exc.errno})"
+            print(f"  {os.path.basename(p)}={val}", flush=True)
 cu.cuMemFree_v2(d_out)
 cu.cuModuleUnload(mod)
 cu.cuCtxDestroy_v2(ctx)
@@ -255,7 +271,10 @@ run_step3() {
   local PRE_MMIO STEP3_CMD
   PRE_MMIO=$(cat <<'PRE3'
 for dep in $(/usr/bin/modinfo -F depends /repo/target/stock-580-kmods/nvidia.ko /repo/target/stock-580-kmods/nvidia-uvm.ko 2>/dev/null | tr ',' ' ' | sort -u); do
-  [ -n "$dep" ] && /usr/bin/modprobe "$dep" 2>/dev/null || true
+  case "$dep" in
+    ""|nvidia*) continue ;;
+  esac
+  /usr/bin/modprobe "$dep" 2>/dev/null || true
 done
 mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
 echo 131072 > /sys/kernel/tracing/buffer_size_kb
@@ -263,6 +282,7 @@ echo mmiotrace > /sys/kernel/tracing/current_tracer
 ( /usr/bin/cat /sys/kernel/tracing/trace_pipe & echo $! > /tmp/trace_cat.pid; wait ) | /usr/bin/zstd -1 -q -f -o /repo/target/gtx1070-cold-mmiotrace.txt.zst &
 echo $! > /tmp/trace_zstd.pid
 echo "MARK: PRE_INSMOD" > /sys/kernel/tracing/trace_marker
+echo "PRE_MMIO_OK tracer=$(cat /sys/kernel/tracing/current_tracer)"
 PRE3
 )
 
@@ -270,7 +290,7 @@ PRE3
 echo "MARK: POST_INSMOD" > /sys/kernel/tracing/trace_marker
 nvidia-smi --query-gpu=name,vbios_version,pstate,clocks.gr,clocks.mem --format=csv
 echo "MARK: PRE_CUDA_P0" > /sys/kernel/tracing/trace_marker
-timeout 90 python3 - <<'PY'
+timeout 120 python3 - <<'PY'
 import ctypes, subprocess, time
 cu = ctypes.CDLL("libcuda.so.1")
 cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
@@ -295,9 +315,11 @@ echo nop > /sys/kernel/tracing/current_tracer
 sleep 1
 kill "$(cat /tmp/trace_cat.pid 2>/dev/null)" 2>/dev/null || true
 wait "$(cat /tmp/trace_zstd.pid 2>/dev/null)" 2>/dev/null || true
+sync
 echo "=== TRACE_STATS ==="
 cat /sys/kernel/tracing/per_cpu/cpu0/stats 2>/dev/null || true
 ls -lh /repo/target/gtx1070-cold-mmiotrace.txt.zst
+/usr/bin/zstd -t /repo/target/gtx1070-cold-mmiotrace.txt.zst && echo "TRACE_ZST_OK"
 [ "$ST_RC" -eq 0 ]
 GUEST3
 )
@@ -308,7 +330,7 @@ GUEST3
     --bdf "$GPU_BDF" \
     --driver stock \
     --rombar-off \
-    --timeout 240 \
+    --timeout 360 \
     --pre-insmod-cmd "$PRE_MMIO" \
     --cmd "$STEP3_CMD"
   local rc=$?
