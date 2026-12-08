@@ -413,5 +413,33 @@ class StageBusyboxTests(unittest.TestCase):
             self.assertIn("ldd failed while inspecting busybox", str(ctx.exception))
 
 
+class RunQemuTimeoutTests(unittest.TestCase):
+    def test_timeout_kills_entire_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            cmd = [
+                "sh",
+                "-c",
+                f"sleep 30 & echo $! > {pid_file}; echo booted; wait",
+            ]
+            timed_out, rc, out = vfio.run_qemu_with_timeout(
+                cmd, timeout=0.4, grace_seconds=0.5
+            )
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertIn("booted", out)
+            child_pid = int(pid_file.read_text().strip())
+            # Allow the kernel a brief tick to reap the killed child process.
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                vfio.time.sleep(0.05)
+            self.assertFalse(alive, f"child process {child_pid} leaked after timeout")
+
+
 if __name__ == "__main__":
     unittest.main()

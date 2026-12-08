@@ -2961,6 +2961,48 @@ fn gp104_runtime_boost() -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn ensure_gp104_posted_for_signed_runtime(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<(), i32> {
+    use crate::gpu::DevinitProgress;
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, pre_gsp_boot};
+
+    if profile.id != ChipId::Gp104 || !matches!(lease.device(), Ok(0x1bb3 | 0x1b81)) {
+        return Ok(());
+    }
+    let needs_devinit = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        let progress = guard.devinit_progress().get();
+        if progress == DevinitProgress::DmaRetained {
+            return Err(-5);
+        }
+        let post = guard.read(pre_gsp_boot::NV_PTOP_SCRATCH0)?;
+        !pre_gsp_boot::is_pascal_devinit_completed(post)
+            || matches!(
+                progress,
+                DevinitProgress::LaunchIncomplete | DevinitProgress::BusPending
+            )
+    };
+    if !needs_devinit {
+        return Ok(());
+    }
+    // Load the GP10x Devinit firmware pack in sleepable context before locking BAR0.
+    let pci = lease.pci_token();
+    let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    let count = legacy_fw
+        .as_ref()
+        .ok()
+        .and_then(|loaded| loaded.pack().ok())
+        .map_or(0, |pack| pack.len());
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, count) };
+    let mut guard = unsafe { lease.lock_register_io()? };
+    crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?;
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn try_gp107_signed_runtime_with_pcie(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
@@ -2971,6 +3013,7 @@ fn try_gp107_signed_runtime_with_pcie(
     if crate::gp107_firmware::is_quarantined(pci) { return Err(-16); }
     let pcie_slot = xp_link_slot(crate::gpu_registry::key_for(lease)?.generation())?;
     let _pcie_reservation = XpLinkReservation(pcie_slot);
+    ensure_gp104_posted_for_signed_runtime(lease, profile)?;
     {
         let mut guard = unsafe { lease.lock_register_io()? };
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
@@ -2981,11 +3024,6 @@ fn try_gp107_signed_runtime_with_pcie(
         if profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
             let post = guard.read(nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PTOP_SCRATCH0)?;
             if !nv_rs_core::gpu::legacy_hal::pre_gsp_boot::is_pascal_devinit_completed(post) {
-                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-                    && matches!(lease.device(), Ok(0x1bb3 | 0x1b81))
-                {
-                    return Ok(false);
-                }
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_UNPOSTED, post) };
                 return Err(-6);
             }
