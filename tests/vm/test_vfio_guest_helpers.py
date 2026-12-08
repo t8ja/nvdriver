@@ -441,5 +441,81 @@ class RunQemuTimeoutTests(unittest.TestCase):
             self.assertFalse(alive, f"child process {child_pid} leaked after timeout")
 
 
+class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
+    """ensure_vfio_bound must refuse non-NVIDIA or non-display PCI devices before unbinding."""
+
+    def _mkdev(self, sysfs: Path, bdf: str, vendor: str, pci_class: str, *, iommu_members: list[str] | None = None) -> Path:
+        dev = sysfs / "bus/pci/devices" / bdf
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "vendor").write_text(vendor + "\n")
+        (dev / "class").write_text(pci_class + "\n")
+        if iommu_members is not None:
+            grp = dev / "iommu_group/devices"
+            grp.mkdir(parents=True, exist_ok=True)
+            for m in iommu_members:
+                (grp / m).mkdir(exist_ok=True)
+        return dev
+
+    def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, "0000:26:00.0", "0x10de", "0x030000")
+            self._mkdev(sysfs, "0000:26:00.1", "0x10de", "0x040300")
+            self._mkdev(sysfs, "0000:b3:00.0", "0x10de", "0x030200")
+            vfio.validate_nvidia_gpu_device(
+                "0000:26:00.0", ["0000:26:00.0", "0000:26:00.1"], sys_root=sysfs
+            )
+            vfio.validate_nvidia_gpu_device("0000:b3:00.0", ["0000:b3:00.0"], sys_root=sysfs)
+
+    def test_refuses_nvme_and_nic_before_calling_sh_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:01:00.0", "0x144d", "0x010802", iommu_members=["0000:01:00.0"]
+            )
+            self._mkdev(
+                sysfs, "0000:04:00.0", "0x8086", "0x020000", iommu_members=["0000:04:00.0"]
+            )
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                for bdf in ("0000:01:00.0", "0000:04:00.0"):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        vfio.ensure_vfio_bound(bdf, sys_root=sysfs)
+                    self.assertIn("not an NVIDIA display/compute GPU", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+    def test_refuses_nvidia_audio_function_as_primary_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs,
+                "0000:26:00.1",
+                "0x10de",
+                "0x040300",
+                iommu_members=["0000:26:00.0", "0000:26:00.1"],
+            )
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.ensure_vfio_bound("0000:26:00.1", sys_root=sysfs)
+                self.assertIn("not an NVIDIA display/compute GPU", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+    def test_refuses_non_nvidia_sibling_in_iommu_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs,
+                "0000:26:00.0",
+                "0x10de",
+                "0x030000",
+                iommu_members=["0000:26:00.0", "0000:26:00.1"],
+            )
+            self._mkdev(sysfs, "0000:26:00.1", "0x8086", "0x040300")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.ensure_vfio_bound("0000:26:00.0", sys_root=sysfs)
+                self.assertIn("non-NVIDIA device", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

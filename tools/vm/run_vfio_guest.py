@@ -321,27 +321,79 @@ def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     return link.resolve().name
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
-    iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
+def _read_sysfs_hex(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip().lower()
+    except OSError as exc:
+        raise RuntimeError(f"cannot read PCI sysfs attribute {path}: {exc}") from exc
+
+
+def validate_nvidia_gpu_device(
+    bdf: str,
+    members: Sequence[str] | None = None,
+    *,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    """Refuse to touch any PCI device that is not an NVIDIA display/compute GPU.
+
+    Verifies `bdf` has `vendor == 0x10de` and PCI `class` in `0x03xxxx` (VGA/3D/Display),
+    and when `members` is provided verifies every companion device in the IOMMU group also
+    belongs to NVIDIA (`vendor == 0x10de`, e.g. GPU HDA audio / USB-C). Fails closed
+    before any driver unbind so a wrong BDF (such as an NVMe boot drive or NIC) can never
+    be detached from the host.
+    """
+    dev_dir = sys_root / "bus/pci/devices" / bdf
+    if not dev_dir.exists():
+        raise RuntimeError(f"refusing to bind {bdf} to vfio-pci: PCI device does not exist")
+    vendor = _read_sysfs_hex(dev_dir / "vendor")
+    pci_class = _read_sysfs_hex(dev_dir / "class")
+    if vendor != "0x10de" or not pci_class.startswith("0x03"):
+        raise RuntimeError(
+            f"refusing to bind {bdf} to vfio-pci: not an NVIDIA display/compute GPU "
+            f"(vendor={vendor}, class={pci_class}; expected vendor=0x10de, class=0x03xxxx)"
+        )
+    if members is not None:
+        for dev in members:
+            m_dir = sys_root / "bus/pci/devices" / dev
+            m_vendor = _read_sysfs_hex(m_dir / "vendor")
+            if m_vendor != "0x10de":
+                m_class = _read_sysfs_hex(m_dir / "class") if (m_dir / "class").exists() else "?"
+                raise RuntimeError(
+                    f"refusing to bind {dev} (IOMMU group sibling of {bdf}) to vfio-pci: "
+                    f"non-NVIDIA device (vendor={m_vendor}, class={m_class})"
+                )
+
+
+def ensure_vfio_bound(
+    bdf: str,
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
+    validate_nvidia_gpu_device(bdf, sys_root=sys_root)
+
+    iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
     members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+    validate_nvidia_gpu_device(bdf, members, sys_root=sys_root)
 
     # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
     if not force_unbind:
         for dev in members:
-            if bound_driver(dev) == "nvidia":
-                check_no_active_gpu_clients(dev)
+            if bound_driver(dev, sys_root=sys_root) == "nvidia":
+                check_no_active_gpu_clients(dev, sys_root=sys_root)
 
     # Bind every member of the same-slot IOMMU group to vfio-pci so VFIO group ownership succeeds.
     for dev in members:
-        drv = bound_driver(dev)
+        drv = bound_driver(dev, sys_root=sys_root)
         if drv == "vfio-pci":
             continue
         if drv is not None:
             sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
-        if not Path("/sys/bus/pci/drivers/vfio-pci").exists():
+        if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
             # The driver directory this bind writes to does not exist until the module is
             # loaded, and a host that has never used passthrough will not have it loaded.
             sh("sudo -n modprobe vfio-pci")
@@ -352,7 +404,7 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
             # Writing driver_override can make the driver core bind the device on its own, in
             # which case the explicit bind returns EBUSY even though the device is where we
             # want it. Only re-raise if it really did not end up on vfio-pci.
-            if bound_driver(dev) != "vfio-pci":
+            if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
                 raise
 
 
@@ -911,7 +963,32 @@ def run_self_check() -> int:
         except RuntimeError as exc:
             _check("Incomplete /dev/nvidia* holder scan" in str(exc), "worker fail closed error message")
 
-    print(json.dumps({"self_check": "PASS", "checks": 5}, indent=2))
+    # 6. NVIDIA GPU device guard: accepts NVIDIA VGA/3D + NVIDIA HDA sibling; rejects NVMe/NIC/non-display/foreign sibling.
+    with tempfile.TemporaryDirectory() as td:
+        sysfs = Path(td)
+        for bdf, vendor, cls in (
+            ("0000:26:00.0", "0x10de\n", "0x030000\n"),
+            ("0000:26:00.1", "0x10de\n", "0x040300\n"),
+            ("0000:01:00.0", "0x144d\n", "0x010802\n"),
+            ("0000:26:00.2", "0x8086\n", "0x020000\n"),
+        ):
+            d = sysfs / "bus/pci/devices" / bdf
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(vendor)
+            (d / "class").write_text(cls)
+        validate_nvidia_gpu_device("0000:26:00.0", ["0000:26:00.0", "0000:26:00.1"], sys_root=sysfs)
+        for bad_bdf, bad_members in (
+            ("0000:01:00.0", None),
+            ("0000:26:00.1", None),
+            ("0000:26:00.0", ["0000:26:00.0", "0000:26:00.2"]),
+        ):
+            try:
+                validate_nvidia_gpu_device(bad_bdf, bad_members, sys_root=sysfs)
+                raise AssertionError(f"expected rejection for {bad_bdf} / {bad_members}")
+            except RuntimeError:
+                pass
+
+    print(json.dumps({"self_check": "PASS", "checks": 6}, indent=2))
     return 0
 
 

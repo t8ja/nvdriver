@@ -106,3 +106,20 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 - **Automated review approval is required before merging code changes.** Agents are only allowed to merge PRs containing code changes after an approved automated review on the latest head commit with no unresolved actionable findings.
 - **Primary reviewer (CodeRabbit):** Wait for CodeRabbit to complete its review (never merge while CodeRabbit is `Review in progress`, unreviewed, or has unresolved actionable findings).
 - **Rate-limit fallback (Greptile):** When CodeRabbit is `Review rate limited`, do not merge unreviewed — either wait for CodeRabbit quota to refill (`@coderabbitai review`) **or** trigger `@greptileai` and confirm a completed Greptile review on the latest head commit with all actionable findings resolved before merging.
+
+---
+
+## 4. Machine safety rules (`grdosija` — Zotac GTX 1070 test host)
+
+These facts are **permanent** for `grdosija` (`mrkli`, Arch Linux `7.3.7-zen1-1-zen`, AMD Ryzen 5 3600, no iGPU, Cinnamon via `lightdm.service`). Never guess BDFs from memory.
+
+- **TARGET GPU BDF:** **`0000:26:00.0`** (Zotac GTX 1070, `vendor=0x10de`, `device=0x1b81`, rev `a1`, subsys `19da:1435`, `class=0x030000`, VBIOS `86.04.50.00.98`, 3 GPCs / 15 TPCs with GPC1 fused off).
+- **GPU HDA SIBLING BDF:** **`0000:26:00.1`** (`vendor=0x10de`, `device=0x10f0`, `class=0x040300`, driver `snd_hda_intel`).
+- **IOMMU GROUP:** Group `16` — contains **only** `0000:26:00.0` and `0000:26:00.1`.
+- **FORBIDDEN BDF — NEVER TOUCH `0000:01:00.0`:** On `grdosija`, `0000:01:00.0` is the **NVMe root boot drive**. Unbinding it to `vfio-pci` shuts down NVMe, drops SSH, and panics `systemd` PID 1 (incident 2026-12-08).
+- **Mandatory code & script safeguards:**
+  1. `tools/vm/run_vfio_guest.py` (`ensure_vfio_bound` -> `validate_nvidia_gpu_device`) must always verify `vendor == 0x10de` and `class == 0x03xxxx` for `--bdf` and `vendor == 0x10de` for every IOMMU group sibling **before** any `unbind` or `driver_override` write.
+  2. Always run `grdosija` VFIO sessions through `tools/vm/grdosija_vfio_run.sh` (launched under `sudo systemd-run --wait --collect`), which auto-verifies `10de:1b81` / `19da:1435` at `0000:26:00.0` before stopping `lightdm` and restores `nvidia` + `snd_hda_intel` + `lightdm` on `EXIT`.
+  3. Never modify persistent stock host config (`nvidia-580xx-dkms`, `/etc/modprobe.d/*`, `./install.sh`) and never run sysfs PCI resets (`.../reset`, `.../remove`).
+  4. Never use bare `exit` inside `run_vfio_guest.py --cmd` (runs inline in guest PID 1 `/init`); always pass `--rombar-off`.
+
