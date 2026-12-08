@@ -4927,7 +4927,16 @@ impl Engine for LiveEngine {
     }
 
     fn supports_gp107_cuda_boost(&self, _gpu: u32) -> bool {
-        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp107))
+        unsafe extern "C" {
+            fn nv_rs_gp104_runtime_boost() -> bool;
+        }
+        match self.arch_mode {
+            EngineArchMode::Pascal(chip) => nv_rs_core::gpu::gp107_boost::runtime_clock_chip(
+                chip,
+                unsafe { nv_rs_gp104_runtime_boost() },
+            ),
+            _ => false,
+        }
     }
 
     fn gp107_cuda_boost(
@@ -4940,10 +4949,10 @@ impl Engine for LiveEngine {
             )
             || !self.has_gp107_graphics()
         {
-            // GP102 (GTX 1080 Ti) and GP104 (GTX 1070 Ti, `gp104_runtime_boost=1`) share the
-            // signed-PMU CUDA boost path; their board scope guards (10de:1b06 / 10de:1b82) are
-            // applied where the clock path is prepared. Without a clock path the runtime
-            // answers NOT_SUPPORTED (nv_rs_runtime_request_clock).
+            // GP102 (GTX 1080 Ti) and GP104 (GTX 1070 / GTX 1070 Ti, `gp104_runtime_boost=1`)
+            // share the signed-PMU CUDA boost path; their board scope guards
+            // (10de:1b06 / 10de:1b81 / 10de:1b82) are applied where the clock path is prepared.
+            // Without a clock path the runtime answers NOT_SUPPORTED (nv_rs_runtime_request_clock).
             return NvStatus::NOT_SUPPORTED;
         }
         if !destroy {

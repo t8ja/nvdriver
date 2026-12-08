@@ -24,7 +24,7 @@
 
 use super::{
     chip_arch::BootId,
-    gp104_mclk::PCI_ID_GTX_1070_TI,
+    gp104_mclk::{PCI_ID_GTX_1070, PCI_ID_GTX_1070_TI},
     gp107_clock_domains::ClockDomains,
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::evaluated_point,
@@ -87,6 +87,10 @@ pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
+/// Factory OC ceiling for GP104 GTX 1070 (`10de:1b81`): factory-overclocked boards such as
+/// Zotac AMP Extreme (`19da:1435`, VBIOS `86.04.50.00.98`) ship with `+254,000 kHz` GPC2CLK
+/// (`+127 MHz` 1x) in BIT `P` +0x98 entry 0.
+pub const GP104_1070_MAX_FACTORY_DELTA_KHZ: i32 = 280_000;
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
@@ -99,6 +103,13 @@ pub const GP104_MIN_POWER_LIMIT_MW: u32 = 90_000;
 pub const GP104_MAX_RATED_POWER_MW: u32 = 180_000;
 pub const GP104_MAX_POWER_LIMIT_MW: u32 = 252_000;
 
+/// GP104 GTX 1070 (`10de:1b81`) TOTAL_GPU power policy bounds. Covers reference 150 W boards
+/// and the owner's Zotac GTX 1070 (`19da:1435`, VBIOS `86.04.50.00.98`, BIT `P` +0x2c entry 2
+/// type 0x21: min 125,000 / rated 250,000 / max 300,000 mW).
+pub const GP104_1070_MIN_POWER_LIMIT_MW: u32 = 75_000;
+pub const GP104_1070_MAX_RATED_POWER_MW: u32 = 250_000;
+pub const GP104_1070_MAX_POWER_LIMIT_MW: u32 = 300_000;
+
 /// `(min floor, rated ceiling, max ceiling)` accepted for this board's TOTAL_GPU power policy.
 pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
     if pci_id == PCI_ID_GTX_1070_TI {
@@ -106,6 +117,12 @@ pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
             GP104_MIN_POWER_LIMIT_MW,
             GP104_MAX_RATED_POWER_MW,
             GP104_MAX_POWER_LIMIT_MW,
+        )
+    } else if pci_id == PCI_ID_GTX_1070 {
+        (
+            GP104_1070_MIN_POWER_LIMIT_MW,
+            GP104_1070_MAX_RATED_POWER_MW,
+            GP104_1070_MAX_POWER_LIMIT_MW,
         )
     } else {
         (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW)
@@ -601,24 +618,23 @@ fn read_i32(bytes: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Scope check for GP104 GTX 1070 Ti (`10de:1b82`, `arch == 0x130 && impl == 0x4`).
+/// Scope check for GP104 GTX 1070 Ti (`10de:1b82`) and GTX 1070 (`10de:1b81`),
+/// `arch == 0x130 && impl == 0x4`.
 ///
-/// Evidence (owner-approved one-time stock 580.178.04 mmiotrace on this board, run31,
-/// `gp104-boost/traces/run31-stock-gp104-mclk-mmiotrace.txt.xz`): the stock driver sends the
-/// same PMU sequence the GP102 governor uses, with the same encodings and super-surface
-/// offsets: PMGR SET classes 0x2a/0x26/0x27/0x28/0x29 then `PMGR_LOAD` (L763316-L879086;
-/// I2C_DEVICE slot 0 = INA3221 8-bit 0x80, flags 0x0c28, port 2; PWR_DEVICE slot 0 = INA3221
-/// shunts 5/2/2 mOhm, config 0x7407, maskEnable 2), `CLK_LOAD` sub 4 arg 4 (L808734),
-/// `VFE_EQU_MONITOR_SET` slot 0 = eq 0 type 2 (L816969) and `VFE_EQU_MONITOR_GET` (L817390).
+/// Evidence: owner-approved one-time stock 580.196.07 mmiotraces on both boards (1070 Ti
+/// run31; Zotac GTX 1070 `19da:1435` `mmiotrace-warm.txt.zst` L799683-L912251): both send the
+/// same PMGR SET classes 0x2a/0x26/0x27/0x28/0x29 + `PMGR_LOAD` (INA3221 addr 0x80, flags
+/// 0x0c28, port 2, shunts 5/2/2 mOhm, config 0x7407, maskEnable 2), `CLK_LOAD` sub 4 arg 4
+/// (L844370), `VFE_EQU_MONITOR_SET` (L850869), and `VFE_EQU_MONITOR_GET` (L851270).
 pub const fn gp104_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
-    if pci_id != PCI_ID_GTX_1070_TI {
+    if pci_id != PCI_ID_GTX_1070_TI && pci_id != PCI_ID_GTX_1070 {
         return false;
     }
     let id = BootId::decode(boot0, 0);
     id.boot0_arch == 0x130 && id.boot0_impl == 0x4
 }
 
-/// Boards the Boost 3.0 governor accepts: GP102 GTX 1080 Ti or GP104 GTX 1070 Ti.
+/// Boards the Boost 3.0 governor accepts: GP102 GTX 1080 Ti or GP104 GTX 1070 / 1070 Ti.
 pub const fn boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     gp102_boost3_in_scope(boot0, pci_id) || gp104_boost3_in_scope(boot0, pci_id)
 }
@@ -632,7 +648,7 @@ pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     id.boot0_arch == 0x130 && id.boot0_impl == 0x2
 }
 
-fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
+fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8], pci_id: u32) -> Result<i32, Boost3Refusal> {
     let Some(ptr) = read_u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) else {
         return Ok(0);
     };
@@ -654,7 +670,12 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
         return Err(Boost3Refusal::FactoryOcTable);
     }
     let delta_khz = read_i32(entry0, 1).ok_or(Boost3Refusal::FactoryOcTable)?;
-    if !(0..=MAX_FACTORY_DELTA_KHZ).contains(&delta_khz) || delta_khz % 1000 != 0 {
+    let max_delta_khz = if pci_id == PCI_ID_GTX_1070 {
+        GP104_1070_MAX_FACTORY_DELTA_KHZ
+    } else {
+        MAX_FACTORY_DELTA_KHZ
+    };
+    if !(0..=max_delta_khz).contains(&delta_khz) || delta_khz % 1000 != 0 {
         return Err(Boost3Refusal::FactoryOcTable);
     }
     Ok(delta_khz)
@@ -686,7 +707,8 @@ fn parse_rated_power_mw(rom: &[u8], perf: &[u8], pci_id: u32) -> Result<u32, Boo
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
+    // Pascal Power Policy 3.0 headers are 37 bytes (0x25, e.g. GP104 GTX 1070) or 38 bytes (0x26).
+    if tbl.len() < 37 || tbl[0] != 0x30 || tbl[1] < 37 || tbl[2] < 46 || tbl[3] == 0 {
         return Err(Boost3Refusal::PowerPolicyTable);
     }
     let hsz = usize::from(tbl[1]);
@@ -846,7 +868,7 @@ impl Boost3VbiosConfig {
         }
         let perf = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf)
             .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
-        let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
+        let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf, pci_id)?;
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
         let rated_power_mw = parse_rated_power_mw(rom, perf, pci_id)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
@@ -1505,15 +1527,17 @@ mod tests {
     }
 
     #[test]
-    fn scope_guard_accepts_gp104_1070ti_board_only() {
+    fn scope_guard_accepts_gp104_1070_and_1070ti_boards() {
         assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070_TI));
+        assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070));
         assert!(boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070_TI));
+        assert!(boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070));
         assert!(boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1080_TI));
-        // GP104 die with another board id (GTX 1080 / 1070) stays out.
+        // GP104 die with another board id (GTX 1080) stays out.
         assert!(!gp104_boost3_in_scope(0x1340_00a1, 0x1b80_10de));
-        assert!(!gp104_boost3_in_scope(0x1340_00a1, 0x1b81_10de));
-        // 1070 Ti id with a non-GP104 PMC_BOOT_0 stays out.
+        // 1070 / 1070 Ti ids with a non-GP104 PMC_BOOT_0 stay out.
         assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1070_TI));
+        assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1070));
         assert!(!boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1070_TI));
     }
 
@@ -1525,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn gp104_power_policy_bounds_match_the_1070ti_vbios() {
+    fn gp104_power_policy_bounds_match_the_1070ti_and_1070_vbios() {
         // Values read from the owner's 1070 Ti VBIOS power policy entry 2 (type 0x21).
         let mut rom = make_synthetic_gp102_rom(0, 180_000, 83, 5);
         set_power_policy(&mut rom, 90_000, 180_000, 252_000);
@@ -1537,16 +1561,57 @@ mod tests {
             Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::PowerPolicyTable)
         );
-        // A GP104 table with a max above the 1070 Ti board's 252 W is refused.
+        // A GP104 table with a max above the 1070 Ti board's 252 W is refused for 1070 Ti.
         set_power_policy(&mut rom, 90_000, 180_000, 300_000);
         assert_eq!(
             Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI),
             Err(Boost3Refusal::PowerPolicyTable)
         );
-        // A rated limit above 180 W is clamped to 180 W.
+        // A rated limit above 180 W is clamped to 180 W on 1070 Ti.
         set_power_policy(&mut rom, 90_000, 200_000, 252_000);
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI).unwrap();
         assert_eq!(cfg.rated_power_mw, 180_000);
+        // Zotac GTX 1070 (10de:1b81, 19da:1435) VBIOS reads 125 / 250 / 300 W.
+        set_power_policy(&mut rom, 125_000, 250_000, 300_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
+        assert_eq!(cfg.rated_power_mw, 250_000);
+        // GTX 1070 rejects max above 300 W.
+        set_power_policy(&mut rom, 125_000, 250_000, 350_000);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+    }
+
+    #[test]
+    fn gtx1070_accepts_factory_oc_254mhz_and_37byte_power_policy_header() {
+        // Zotac GTX 1070 AMP Extreme (10de:1b81) ships with +254,000 kHz GPC2CLK factory OC
+        // and a 37-byte (0x25) Power Policy 3.0 header.
+        let mut rom = make_synthetic_gp102_rom(254_000, 250_000, 83, 5);
+        // Shift entry 0 of Power Policy 3.0 from offset 38 to 37 and set header size = 37.
+        let entry = rom[0x0500 + 38..0x0500 + 38 + 46].to_vec();
+        rom[0x0501] = 37;
+        rom[0x0500 + 37..0x0500 + 37 + 46].copy_from_slice(&entry);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
+        assert_eq!(cfg.factory_delta_khz, 254_000);
+        assert_eq!(cfg.rated_power_mw, 250_000);
+        // GP102 and GTX 1070 Ti keep the stricter 200,000 kHz factory OC ceiling.
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        // GTX 1070 still refuses factory OC above GP104_1070_MAX_FACTORY_DELTA_KHZ.
+        let bad_oc = make_synthetic_gp102_rom(300_000, 250_000, 83, 5);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&bad_oc, 0x1340_00a1, PCI_ID_GTX_1070),
+            Err(Boost3Refusal::FactoryOcTable)
+        );
+        // Power Policy 3.0 headers shorter than 37 bytes are rejected.
+        rom[0x0501] = 36;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
     }
 
     #[test]

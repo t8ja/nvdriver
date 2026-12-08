@@ -72,6 +72,19 @@ fn write_u32(row: &mut [u8], offset: usize, value: u32) {
 /// supported version uses calibrated logic-rail VIN sensors and a
 /// single FLL descriptor table. Unsupported revisions fail before use.
 pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), NvStatus> {
+    serialize_group_for_gpcs(rom, fuses, u32::MAX, out)
+}
+
+/// Same as [`serialize_group`], filtering out fused-off GPC VIN/FLL entries not present in
+/// `active_gpc_mask` (observed in stock 580.196.07 on GTX 1070 `10de:1b81` with GPC1 fused).
+pub fn serialize_group_for_gpcs(
+    rom: &[u8],
+    fuses: &Fuses,
+    active_gpc_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    use super::gp107_clock_fll::gpc_controller_enabled;
+
     if out.len() != GROUP_BYTES || fuses.revision == u32::MAX {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -91,7 +104,10 @@ pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), 
     }
     let mut shared = [0u32; 32];
     let mut fll_ids = 0u32;
-    for record in fll.chunks_exact(fll_stride).filter(|row| row[0] != 0) {
+    for record in fll
+        .chunks_exact(fll_stride)
+        .filter(|row| row[0] != 0 && gpc_controller_enabled(row[2], active_gpc_mask))
+    {
         let bit = 1u32
             .checked_shl(u32::from(record[2]))
             .filter(|bit| fll_ids & bit == 0)
@@ -108,7 +124,7 @@ pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), 
     let mut vin_ids = 0u32;
     let mut mask = 0u32;
     for (index, record) in vin.chunks_exact(vin_stride).enumerate() {
-        if record[0] == 0 {
+        if record[0] == 0 || !gpc_controller_enabled(record[2], active_gpc_mask) {
             continue;
         }
         if record[0] != 1 || record[1] != 0 {
@@ -210,5 +226,81 @@ mod tests {
         assert_eq!(fuses.calibration(0), Ok((10_152, 447_500)));
         assert_eq!(fuses.calibration(10), Ok((9_892, 440_750)));
         assert_eq!(fuses.calibration(9), Err(NvStatus::NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn floorswept_gpc1_omitted_from_vin_group_and_shared_masks() {
+        let mut rom = std::vec![0u8; 0x600];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'C';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x210..0x214].copy_from_slice(&0x0300u32.to_le_bytes()); // FLL
+        rom[0x214..0x218].copy_from_slice(&0x0400u32.to_le_bytes()); // VIN
+
+        // FLL v1.0: 6 entries (GPC0..3, SYS, XBAR).
+        rom[0x300..0x306].copy_from_slice(&[0x10, 6, 15, 6, 0, 0]);
+        for (i, &(dom, id, vin_logic)) in [
+            (0u8, 3u8, 0u8),
+            (0, 4, 1),
+            (0, 5, 2),
+            (0, 6, 3),
+            (3, 0, 5),
+            (1, 2, 5),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let off = 0x306 + i * 15;
+            rom[off..off + 15].copy_from_slice(&[
+                1, dom, id, 0x29, 0x00, vin_logic, 4, 0xf0, 0xff, 7, i as u8, 0x95, 0x01, 0x2a,
+                0x03,
+            ]);
+        }
+
+        // VIN v1.0: header flags0 = rev 2 | disable_allowed(8) = 0x0a, 6 entries.
+        rom[0x400..0x409].copy_from_slice(&[0x10, 9, 3, 6, 0x0a, 0, 0, 0, 0]);
+        for (i, &id) in [3u8, 4, 5, 6, 10, 0].iter().enumerate() {
+            rom[0x409 + i * 3..0x409 + (i + 1) * 3].copy_from_slice(&[1, 0, id]);
+        }
+
+        let fuses = Fuses {
+            revision: 2,
+            gpc0: 0x01e0_68c1,
+            gpc1: 0,
+            gpc2: 0x0046_70ea,
+            gpc3: 0x004a_381a,
+            gpc4: 0,
+            gpc5: 0,
+            shared: 0x004a_1074,
+            sram: 0x0044_103f,
+        };
+        let mut out = [0u8; GROUP_BYTES];
+        assert_eq!(
+            serialize_group_for_gpcs(&rom, &fuses, 0b1101, &mut out),
+            Ok(())
+        );
+        // Header mask = 0x3d (slot 1 GPC1 omitted).
+        assert_eq!(
+            u32::from_le_bytes(out[0x08..0x0c].try_into().unwrap()),
+            0x3d
+        );
+        // Slot 1 (GPC1 id=4) stays zeroed.
+        let row1 = &out[HEADER_BYTES + RECORD_BYTES..HEADER_BYTES + 2 * RECORD_BYTES];
+        assert!(row1.iter().all(|&b| b == 0));
+        // Slot 4 (SRAM id=10) shared mask = bits {0, 2, 3, 5, 6} = 0x6d (bit 4 GPC1 absent).
+        let row4 = &out[HEADER_BYTES + 4 * RECORD_BYTES..HEADER_BYTES + 5 * RECORD_BYTES];
+        assert_eq!(u32::from_le_bytes(row4[8..12].try_into().unwrap()), 0x6d);
     }
 }

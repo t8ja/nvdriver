@@ -18,6 +18,18 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_for_gpcs(rom, domains, u32::MAX, out)
+}
+
+/// Same as [`serialize_group`], omitting fused-off GPC frequency controllers absent from
+/// `active_gpc_mask` (observed in stock 580.196.07 `CLK_CONTROL` on GTX 1070 `10de:1b81`
+/// with GPC1 fused off: `mask = 0x3d`).
+pub fn serialize_group_for_gpcs(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    active_gpc_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -38,7 +50,9 @@ pub fn serialize_group(
     let mut mask = 0u32;
     let mut controller_ids = 0u32;
     for (index, record) in records.chunks_exact(stride).enumerate() {
-        if record[0] == 0 {
+        if record[0] == 0
+            || !super::gp107_clock_fll::gpc_controller_enabled(record[2], active_gpc_mask)
+        {
             continue;
         }
         if record[0] != 1
@@ -184,5 +198,65 @@ mod tests {
             serialize_group(&rom36, &domains36, &mut out36),
             Err(NvStatus::NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn floorswept_gpc1_omitted_from_freq_controllers() {
+        let mut rom = std::vec![0u8; 0x700];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'C';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x208..0x20c].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x218..0x21c].copy_from_slice(&0x0400u32.to_le_bytes());
+
+        rom[0x300..0x307].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xc8, 0x00]);
+        for (idx, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
+            let off = 0x307 + idx * 9;
+            rom[off] = usage;
+            if usage != 0 {
+                rom[off + 1] = 0;
+                rom[off + 2] = 1;
+            }
+        }
+
+        // 6 FreqCtrl entries (GPC0..3, SYS, XBAR), stride 34.
+        rom[0x400..0x406].copy_from_slice(&[0x10, 6, 34, 6, 0x64, 0x00]);
+        for (i, &(dom, id)) in [(0u8, 3u8), (0, 4), (0, 5), (0, 6), (3, 0), (1, 2)]
+            .iter()
+            .enumerate()
+        {
+            let rec = 0x406 + i * 34;
+            rom[rec] = 1;
+            rom[rec + 1] = dom;
+            rom[rec + 2] = id;
+            rom[rec + 3] = 1;
+            rom[rec + 5] = 1;
+            rom[rec + 0x1a] = 0x64;
+        }
+
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut out = [0u8; GROUP_BYTES];
+        assert_eq!(
+            serialize_group_for_gpcs(&rom, &domains, 0b1101, &mut out),
+            Ok(())
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x08..0x0c].try_into().unwrap()),
+            0x3d
+        );
+        let row1 = &out[HEADER_BYTES + RECORD_BYTES..HEADER_BYTES + 2 * RECORD_BYTES];
+        assert!(row1.iter().all(|&b| b == 0));
     }
 }

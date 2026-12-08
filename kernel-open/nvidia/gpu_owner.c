@@ -116,11 +116,11 @@ module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable signed-PMU runtime clock control (CUDA boost) on Pascal GP102/GP104/GP106/GP107; 0 keeps boot clocks and starts the runtime without clock control");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 
-/* GP104 GTX 1070 Ti (10de:1b82) takes the signed-PMU CUDA boost path only when asked.
- * Every check in that path still fails closed to boot clocks. */
+/* GP104 GTX 1070 (10de:1b81) and GTX 1070 Ti (10de:1b82) take the signed-PMU CUDA boost path
+ * only when asked. Every check in that path still fails closed to boot clocks. */
 static bool gp104_runtime_boost = false;
 module_param(gp104_runtime_boost, bool, 0400);
-MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82) into the signed-PMU CUDA boost path (default: 0)");
+MODULE_PARM_DESC(gp104_runtime_boost, "Opt GP104 GTX 1070 (10de:1b81) / GTX 1070 Ti (10de:1b82) into the signed-PMU CUDA boost path (default: 0)");
 bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);

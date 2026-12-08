@@ -1997,11 +1997,14 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
-/// Boards whose live NAFLL clocks hwmon samples: the GP102 GTX 1080 Ti and the GP104
-/// GTX 1070 Ti (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
+/// Boards whose live NAFLL clocks hwmon samples: the GP102 GTX 1080 Ti and GP104
+/// GTX 1070 / GTX 1070 Ti (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
 #[cfg(not(nv_rs_edu_guest))]
 fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
-    matches!(((boot0 >> 20) & 0x1ff, pci_device_id), (0x132, 0x1b06_10de) | (0x134, 0x1b82_10de))
+    matches!(
+        ((boot0 >> 20) & 0x1ff, pci_device_id),
+        (0x132, 0x1b06_10de) | (0x134, 0x1b81_10de | 0x1b82_10de)
+    )
 }
 
 /// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
@@ -2210,7 +2213,8 @@ pub(crate) unsafe fn update_live_telemetry(
                 }
             } else if boot_id.boot0_arch == 0x130
                 && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
-                    || (boot_id.boot0_impl == 0x4 && f.pci_device_id == 0x1b82_10de))
+                    || (boot_id.boot0_impl == 0x4
+                        && matches!(f.pci_device_id, 0x1b81_10de | 0x1b82_10de)))
             {
                 let mode = crate::adapter_start::effective_gp10x_mclk_p0(pci);
                 nv_rs_core::gpu::gp10x_mclk_p0::sample_gp102_mclk_telemetry(
@@ -2469,8 +2473,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
-                let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
-                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
+                if gp10x_clock_board(facts.boot0, facts.pci_device_id) {
                     facts.fan_pwm_inverted =
                         nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(&rd);
                     #[cfg(not(test))]

@@ -8,7 +8,10 @@
 //!   L177261-L177264 register preconditions; L779229-L779518 class 0x16; L780056-L780353 class 0x17;
 //!   L780420-L780690 load; L1110730-L1110995 unload)
 
-use super::{gp10x_mclk_p0::PCI_ID_GTX_1080_TI, pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use super::{
+    gp104_mclk::PCI_ID_GTX_1070, gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    pmu_pmgr::write_boardobjgrp_e32_header, rom_bit,
+};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_FAN: u8 = 0x12;
@@ -141,7 +144,7 @@ pub struct FanTables {
 }
 
 pub fn is_supported_device(pci_id: u32) -> bool {
-    pci_id == PCI_ID_GTX_1080_TI
+    pci_id == PCI_ID_GTX_1080_TI || pci_id == PCI_ID_GTX_1070
 }
 
 pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
@@ -997,5 +1000,25 @@ mod tests {
         assert_eq!(FanPmuMode::from_param(2), FanPmuMode::DryRun);
         assert_eq!(FanPmuMode::from_param(3), FanPmuMode::Off);
         assert_eq!(FanPmuMode::from_param(u32::MAX), FanPmuMode::Off);
+    }
+
+    #[test]
+    fn fan_tables_accept_gtx1070_device_id() {
+        let rom = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1070,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .expect("GTX 1070 must be admitted by gp10x_fan");
+        let mut cooler = std::vec![0u8; COOLER_GROUP_BYTES];
+        let mut policy = std::vec![0u8; POLICY_GROUP_BYTES];
+        assert_eq!(tables.serialize_cooler(&mut cooler), Ok(()));
+        assert_eq!(tables.serialize_policy(&mut policy), Ok(()));
     }
 }

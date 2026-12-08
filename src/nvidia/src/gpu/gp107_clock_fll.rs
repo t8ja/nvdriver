@@ -6,6 +6,32 @@ use super::{
 };
 use nv_rs_abi::NvStatus;
 
+/// Compute the active physical GPC mask from `PTOP_SCAL_NUM_GPCS` (`0x22430`) and
+/// `NV_FUSE_STATUS_OPT_GPC` (`0x21c1c`). Matches stock 580.196.07 on floorswept GP104
+/// boards (e.g. GTX 1070 `10de:1b81`: `num_gpcs = 4`, `opt_gpc = 0x32` -> `0b1101`).
+pub fn active_gpc_mask_from_fuses(num_gpcs: u32, opt_gpc: u32) -> Result<u32, NvStatus> {
+    if num_gpcs == 0 || num_gpcs > 6 || opt_gpc == u32::MAX || (opt_gpc >> 20) == 0xbad {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let full = (1u32 << num_gpcs) - 1;
+    let active = full & !opt_gpc;
+    if active == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(active)
+}
+
+/// True if AVFS/VIN controller `id` is enabled under `active_gpc_mask`: non-GPC controllers
+/// (`0` = SYS/shared, `2` = XBAR, `10` = SRAM) stay enabled; GPC controllers `3..=8` map to
+/// physical GPC bits `0..=5`.
+pub const fn gpc_controller_enabled(id: u8, active_gpc_mask: u32) -> bool {
+    if id >= 3 && id <= 8 {
+        active_gpc_mask & (1u32 << (id - 3)) != 0
+    } else {
+        true
+    }
+}
+
 /// GPC clock controllers on the GP102 board path: six on GP102, the first four on GP104 (four
 /// GPCs; `PMC_BOOT_0` architecture/implementation `0x134`).
 pub const fn gpc_fll_count(boot0: u32) -> usize {
@@ -16,10 +42,21 @@ pub const fn gpc_fll_count(boot0: u32) -> usize {
     }
 }
 
+/// FLL request readback has confirmed every active GPC controller for `active_gpc_mask`.
+pub const fn gpc_readback_complete_for_mask(
+    boot0: u32,
+    active_gpc_mask: u32,
+    gpc_controllers_read: usize,
+) -> bool {
+    let max_gpcs = gpc_fll_count(boot0);
+    let expected = (active_gpc_mask & ((1u32 << max_gpcs) - 1)).count_ones() as usize;
+    expected != 0 && gpc_controllers_read == expected
+}
+
 /// FLL request readback has confirmed every GPC controller the chip has (GP104 skips the rows
-/// its VBIOS table does not list, so it must still end with all four read).
+/// its VBIOS table does not list, so it must still end with all active GPCs read).
 pub const fn gpc_readback_complete(boot0: u32, gpc_controllers_read: usize) -> bool {
-    gpc_controllers_read == gpc_fll_count(boot0)
+    gpc_readback_complete_for_mask(boot0, u32::MAX, gpc_controllers_read)
 }
 
 const HEADER_BYTES: usize = 0x30;
@@ -161,6 +198,17 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_for_gpcs(rom, domains, u32::MAX, out)
+}
+
+/// Same as [`serialize_group`], omitting fused-off GPC controllers absent from
+/// `active_gpc_mask` (observed in stock 580.196.07 on GTX 1070 `10de:1b81` with GPC1 fused).
+pub fn serialize_group_for_gpcs(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    active_gpc_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -184,14 +232,18 @@ pub fn serialize_group(
     let mut domain_master = [u8::MAX; 32];
     let mut broadcast = [0u32; 32];
     for (index, record) in records.chunks_exact(stride).enumerate() {
-        if record[0] == 0 {
+        if record[0] == 0 || !gpc_controller_enabled(record[2], active_gpc_mask) {
             continue;
         }
+        let fll_params = u16::from_le_bytes([record[7], record[8]]);
+        // nvgpu include/nvgpu/bios.h `fll_descriptor_entry_10`: `fll_params` bits [4:0] = mdiv,
+        // bit 5 = skip_pldiv_below_dvco_min, bits [15:6] are unused (0 on GP107/1070 Ti, all-1s
+        // 0xffc0 on Zotac GTX 1070 VBIOS 86.04.50.00.98).
         if record[0] != 1
             || record[5] == u8::MAX
             || record[6] == u8::MAX
-            || record[7] & 0x1f == 0
-            || record[8] != 0
+            || fll_params & 0x001f == 0
+            || !matches!(fll_params & 0xffc0, 0 | 0xffc0)
             || record[11..13] == [0, 0]
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -438,5 +490,128 @@ mod tests {
         let mut gp107_lost_lock = gp107_restored;
         gp107_lost_lock[2] = 0x0000_0001;
         assert!(!clock_state_matches(&gp107_base, &gp107_lost_lock, false));
+    }
+
+    #[test]
+    fn floorswept_gpc_mask_and_fll_filtering_match_gtx1070() {
+        // Zotac GTX 1070 (GP104): num_gpcs=4, NV_FUSE_STATUS_OPT_GPC=0x32 -> GPCs 0, 2, 3 active.
+        let mask = active_gpc_mask_from_fuses(4, 0x32).unwrap();
+        assert_eq!(mask, 0b1101);
+        assert!(gpc_controller_enabled(3, mask));
+        assert!(!gpc_controller_enabled(4, mask));
+        assert!(gpc_controller_enabled(5, mask));
+        assert!(gpc_controller_enabled(6, mask));
+        assert!(gpc_controller_enabled(0, mask));
+        assert!(gpc_controller_enabled(2, mask));
+        assert!(gpc_controller_enabled(10, mask));
+        assert!(gpc_readback_complete_for_mask(0x1340_00a1, mask, 3));
+        assert!(!gpc_readback_complete_for_mask(0x1340_00a1, mask, 4));
+        assert!(!gpc_readback_complete_for_mask(0x1340_00a1, mask, 2));
+
+        // Invalid fuse readings fail closed.
+        assert_eq!(
+            active_gpc_mask_from_fuses(0, 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            active_gpc_mask_from_fuses(7, 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            active_gpc_mask_from_fuses(4, 0x0f),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            active_gpc_mask_from_fuses(4, u32::MAX),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            active_gpc_mask_from_fuses(4, 0xbadf_1100),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Build minimal BIT 'C' ROM with 6 FLL entries (GPC0..3, SYS, XBAR) and fll_params=0xfff0.
+        let build_rom = |fll_params: u16| {
+            let mut rom = std::vec![0u8; 0x600];
+            let bit = 0x100usize;
+            rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+            rom[bit + 8] = 12;
+            rom[bit + 9] = 6;
+            rom[bit + 10] = 1;
+            let sum = rom[bit..bit + 11]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[bit + 11] = 0u8.wrapping_sub(sum);
+            let tok = bit + 12;
+            rom[tok] = b'C';
+            rom[tok + 1] = 2;
+            rom[tok + 2..tok + 4].copy_from_slice(&0x20u16.to_le_bytes());
+            rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+            rom[0x208..0x20c].copy_from_slice(&0x0300u32.to_le_bytes());
+            rom[0x210..0x214].copy_from_slice(&0x0400u32.to_le_bytes());
+
+            rom[0x300..0x307].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xc8, 0x00]);
+            for (idx, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
+                let off = 0x307 + idx * 9;
+                rom[off] = usage;
+                if usage != 0 {
+                    rom[off + 1] = 0;
+                    rom[off + 2] = 1;
+                }
+            }
+
+            // FLL v1.0 header: ver=0x10, hsz=6, esz=15, cnt=6, max_min=0.
+            rom[0x400..0x406].copy_from_slice(&[0x10, 6, 15, 6, 0, 0]);
+            let entries = [
+                (0u8, 3u8, 0u8, 0u8),
+                (0, 4, 1, 1),
+                (0, 5, 2, 2),
+                (0, 6, 3, 3),
+                (3, 0, 5, 4),
+                (1, 2, 5, 5),
+            ];
+            let fp = fll_params.to_le_bytes();
+            for (i, &(dom, id, vin_logic, fc)) in entries.iter().enumerate() {
+                let off = 0x406 + i * 15;
+                rom[off..off + 15].copy_from_slice(&[
+                    1, dom, id, 0x29, 0x00, vin_logic, 4, fp[0], fp[1], 7, fc, 0x95, 0x01, 0x2a,
+                    0x03,
+                ]);
+            }
+            rom
+        };
+
+        let rom = build_rom(0xfff0);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut out = [0u8; GROUP_BYTES];
+        assert_eq!(
+            serialize_group_for_gpcs(&rom, &domains, mask, &mut out),
+            Ok(())
+        );
+        // Header objMask=0x3d (bit 1 GPC1 omitted), masters=0x31, GPC0 broadcast=0x0d.
+        assert_eq!(
+            u32::from_le_bytes(out[0x08..0x0c].try_into().unwrap()),
+            0x3d
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x0c..0x10].try_into().unwrap()),
+            0x31
+        );
+        let row0 = &out[HEADER_BYTES..HEADER_BYTES + RECORD_BYTES];
+        assert_eq!(
+            u32::from_le_bytes(row0[0x28..0x2c].try_into().unwrap()),
+            0x0d
+        );
+        let row1 = &out[HEADER_BYTES + RECORD_BYTES..HEADER_BYTES + 2 * RECORD_BYTES];
+        assert!(row1.iter().all(|&b| b == 0));
+
+        // Unknown non-trivial upper fll_params bits are still rejected.
+        let bad_rom = build_rom(0x0050);
+        let bad_domains = ClockDomains::from_rom(&bad_rom).unwrap();
+        assert_eq!(
+            serialize_group_for_gpcs(&bad_rom, &bad_domains, mask, &mut out),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
     }
 }

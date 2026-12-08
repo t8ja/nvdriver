@@ -2100,18 +2100,21 @@ pub(crate) fn prepare_runtime_clock(
 ) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
-    // GP104 (GTX 1070 Ti only) runs the GP102 board path: six VIN fuse words, PROM
-    // fallback, GP102 FLL restore and MCLK hooks. Its GPC FLL count is read from PMC_BOOT_0.
+    // GP104 (GTX 1070 / 1070 Ti) runs the GP102 board path: active-GPC VIN fuse words, PROM
+    // fallback, GP102 FLL restore and MCLK hooks. Floorswept GPCs (e.g. GTX 1070 GPC1) are
+    // filtered from VIN/FLL groups using PTOP_SCAL_NUM_GPCS + NV_FUSE_STATUS_OPT_GPC.
     let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
-    let board_id = match chip {
-        ChipId::Gp102 => Some(0x1b06_10de),
-        ChipId::Gp104 => Some(0x1b82_10de),
-        _ => None,
+    let pci_id = guard.read(0x0008_8000)?;
+    let board_ok = match chip {
+        ChipId::Gp102 => pci_id == 0x1b06_10de,
+        ChipId::Gp104 => matches!(pci_id, 0x1b81_10de | 0x1b82_10de),
+        _ => true,
     };
-    if let Some(id) = board_id {
-        if guard.read(0x0008_8000)? != id { return Err(-95); }
+    if !board_ok {
+        return Err(-95);
     }
-    let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
+    let active_gpc_mask = pmu::read_active_gpc_mask(&mut guard, gp102)?;
+    let fuses = pmu::read_vin_fuses(&mut guard, gp102, active_gpc_mask)?;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
@@ -2120,11 +2123,11 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
+    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102, active_gpc_mask) } {
         Ok(board) => board,
         Err(_) if gp102 => {
             let mut guard = unsafe { lease.lock_register_io()? };
-            pmu::BoardGroups::from_prom(&mut guard, &fuses)?
+            pmu::BoardGroups::from_prom(&mut guard, &fuses, active_gpc_mask)?
         }
         Err(error) => return Err(error),
     };
